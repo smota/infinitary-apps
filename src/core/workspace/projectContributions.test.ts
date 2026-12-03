@@ -550,7 +550,7 @@ describe("approved once-per-project contribution consent", () => {
         "--git-path",
         "config",
       ]);
-      // Windows private files inherit an ACL; stat exposes no Unix group or other permissions there.
+      // Windows ignores Unix file modes; the Git config inherits its folder's access list.
       if (process.platform === "win32") {
         const {
           user,
