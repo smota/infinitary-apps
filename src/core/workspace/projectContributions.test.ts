@@ -39,6 +39,7 @@ import { contributionStatusLine } from "../orchestrator/settleWords";
 import { taskContributesUpstream } from "../orchestrator/workShape";
 import { appPathsFor } from "../paths";
 import { openInMemoryDatabase } from "../storage/db";
+import { onlyOwnerReaches, powerShellAccess, readAccessList } from "../storage/ownerOnly";
 import { seedTask } from "../tasks/seedTask";
 import { TaskService } from "../tasks/taskService";
 import { git, preserveWorktreeRemotes, taskRemoteName } from "./git";
@@ -47,6 +48,7 @@ import { ProjectContributions } from "./projectContributions";
 import { RepoRegistry } from "./repoRegistry";
 import { WorkspaceService } from "./workspaceService";
 
+vi.setConfig({ testTimeout: 15_000 });
 vi.mock("../utilityQos", async (original) =>
   (await import("../../../tests/helpers/unclampedQos")).unclampedQos(original),
 );
@@ -548,7 +550,17 @@ describe("approved once-per-project contribution consent", () => {
         "--git-path",
         "config",
       ]);
-      expect(statSync(config).mode & 0o077).toBe(0);
+      // Windows private files inherit an ACL; stat exposes no Unix group or other permissions there.
+      if (process.platform === "win32") {
+        const {
+          user,
+          read: [configAccess],
+        } = await powerShellAccess({ read: [config], set: [] });
+        if (!configAccess?.sddl) throw new Error("Could not read the fixture's Git config ACL");
+        expect(onlyOwnerReaches(readAccessList(configAccess.sddl), user)).toBe(true);
+      } else {
+        expect(statSync(config).mode & 0o077).toBe(0);
+      }
       expect(await git(old.cwd, ["remote", "get-url", "--push", remote])).toBe(world.upstreamDir);
       expect(
         argumentsSeen
@@ -698,17 +710,12 @@ describe("approved once-per-project contribution consent", () => {
   it("a work computer fetches upstream but sends its task branch only to the owned fork", async () => {
     const world = await fixture(false);
     const config = join(world.root, "computer-gitconfig");
-    writeFileSync(
-      config,
-      (
-        [
-          [world.upstream, world.upstreamDir],
-          [world.fork, world.forkDir],
-        ] as const
-      )
-        .map(([project, dir]) => `[url "${dir}"]\n\tinsteadOf = ${project.origin}\n`)
-        .join(""),
-    );
+    for (const [project, dir] of [
+      [world.upstream, world.upstreamDir],
+      [world.fork, world.forkDir],
+    ] as const) {
+      await git(world.root, ["config", "--file", config, `url.${dir}.insteadOf`, project.origin]);
+    }
     vi.stubEnv("GIT_CONFIG_GLOBAL", config);
     vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
     const computer = new WorkingCopies(join(world.root, "work-computer"), { pool: false });

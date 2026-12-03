@@ -1,0 +1,9 @@
+{
+  "entries": [],
+  "exclusions": [
+    {
+      "id": "windows-contribution-route-tests",
+      "reason": "Repairs Windows contribution-route integration tests without changing app behavior."
+    }
+  ]
+}
