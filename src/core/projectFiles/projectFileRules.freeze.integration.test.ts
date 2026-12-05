@@ -1341,38 +1341,39 @@ describe("ProjectFileRules minute-pass stalls", () => {
         });
 
         let siblingSettled = false;
-        const pendingSibling = gitProcess
-          .withBackgroundGitGate({ wait: async () => {}, paceMs: () => 0 }, () =>
-            gitProcess.runGitProcess(
-              process.execPath,
-              [
-                "-e",
-                "const fs=require('fs'); fs.writeFileSync(process.argv[1],'started'); const t=setInterval(()=>{ if(fs.existsSync(process.argv[2])){ clearInterval(t); process.stdout.write(process.argv[3]); } },25);",
-                siblingStartedFile,
-                siblingStopFile,
-                options.siblingToken,
-              ],
-              { env: process.env, maxBuffer: 1024 * 1024 },
-            ),
-          )
-          .finally(() => {
-            siblingSettled = true;
-          });
-        // Attach the sibling settlement expectation before submitting the faulty request.
-        const siblingSettlement = expect(pendingSibling).resolves.toBe(options.siblingToken);
-
-        const startedDeadline = Date.now() + 5_000;
-        while (!existsSync(siblingStartedFile)) {
-          if (Date.now() > startedDeadline) {
-            throw new Error("Timed out waiting for pending sibling child to start");
-          }
-          await new Promise((r) => setTimeout(r, 20));
-        }
-        expect(siblingSettled).toBe(false);
-
-        const failAbort = new AbortController();
-        options.enableFault();
+        let pendingSibling: Promise<string> | undefined;
         try {
+          pendingSibling = gitProcess
+            .withBackgroundGitGate({ wait: async () => {}, paceMs: () => 0 }, () =>
+              gitProcess.runGitProcess(
+                process.execPath,
+                [
+                  "-e",
+                  "const fs=require('fs'); const startedAt=Date.now(); fs.writeFileSync(process.argv[1],'started'); const t=setInterval(()=>{ if(fs.existsSync(process.argv[2]) || Date.now()-startedAt>15000){ clearInterval(t); process.stdout.write(process.argv[3]); process.exit(0); } },25);",
+                  siblingStartedFile,
+                  siblingStopFile,
+                  options.siblingToken,
+                ],
+                { env: process.env, maxBuffer: 1024 * 1024 },
+              ),
+            )
+            .finally(() => {
+              siblingSettled = true;
+            });
+          // Attach the sibling settlement expectation before submitting the faulty request.
+          const siblingSettlement = expect(pendingSibling).resolves.toBe(options.siblingToken);
+
+          const startedDeadline = Date.now() + 5_000;
+          while (!existsSync(siblingStartedFile)) {
+            if (Date.now() > startedDeadline) {
+              throw new Error("Timed out waiting for pending sibling child to start");
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          expect(siblingSettled).toBe(false);
+
+          const failAbort = new AbortController();
+          options.enableFault();
           await expect(
             gitProcess.withBackgroundGitGate(
               async () => {},
@@ -1390,12 +1391,17 @@ describe("ProjectFileRules minute-pass stalls", () => {
           expect(canaryLaunched).toBe(false);
           expect(existsSync(canaryFile)).toBe(false);
           expect(siblingSettled).toBe(false);
+          writeFileSync(siblingStopFile, "stop");
+          await siblingSettlement;
+          expect(gitProcess.currentGitRunnerPidForTest()).toBe(runnerPidBefore);
         } finally {
           options.disableFault();
           writeFileSync(siblingStopFile, "stop");
+          await Promise.race([
+            pendingSibling?.catch(() => {}) ?? Promise.resolve(),
+            new Promise((r) => setTimeout(r, 2_000)),
+          ]);
         }
-        await siblingSettlement;
-        expect(gitProcess.currentGitRunnerPidForTest()).toBe(runnerPidBefore);
       };
 
       await runEventFailCase({
@@ -1688,6 +1694,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
                     isFetch: boolean;
                     inWorker: boolean;
                     inBackgroundGate: boolean;
+                    caller: string | undefined;
                     timestampMs: number;
                   }>
                 | undefined
@@ -1709,30 +1716,23 @@ describe("ProjectFileRules minute-pass stalls", () => {
           "Check 26 adopted from sha1 at startup",
         );
         const startupLaunches = await readCapturedLaunches();
-        const startupRepoLaunches = startupLaunches.filter((entry) => entry.repo === repo.path);
-        const startupRuleTreeLaunches = startupRepoLaunches.filter(
-          (entry) =>
-            entry.command === "ls-tree" ||
-            entry.command === "cat-file" ||
-            entry.command === "merge-base",
+        const startupProjectFileLaunches = startupLaunches.filter(
+          (entry) => entry.repo === repo.path && entry.caller === "project-files",
         );
-        expect(startupRuleTreeLaunches.length).toBeGreaterThan(0);
+        expect(startupProjectFileLaunches.length).toBeGreaterThan(0);
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "remote")).toBe(true);
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "symbolic-ref")).toBe(
+          true,
+        );
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "rev-parse")).toBe(
+          true,
+        );
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "ls-tree")).toBe(true);
         expect(
-          startupRuleTreeLaunches.every((entry) => entry.inWorker === true),
-          JSON.stringify(startupRuleTreeLaunches),
+          startupProjectFileLaunches.every((entry) => entry.inWorker === true),
+          JSON.stringify(startupProjectFileLaunches),
         ).toBe(true);
-        expect(
-          startupRepoLaunches.some((entry) => entry.command === "remote" && entry.inWorker),
-        ).toBe(true);
-        expect(
-          startupRepoLaunches.some((entry) => entry.command === "symbolic-ref" && entry.inWorker),
-        ).toBe(true);
-        expect(
-          startupRepoLaunches.some((entry) => entry.command === "rev-parse" && entry.inWorker),
-        ).toBe(true);
-        expect(
-          startupRepoLaunches.some((entry) => entry.command === "ls-tree" && entry.inWorker),
-        ).toBe(true);
+        expect(startupProjectFileLaunches.some((entry) => entry.isFetch)).toBe(false);
 
         // Advance refs/remotes/origin/main to sha2 while keeping HEAD at localSha, and wait
         // for the real 60s minute sweep to adopt Check 27 from sha2.

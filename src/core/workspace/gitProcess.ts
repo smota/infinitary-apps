@@ -285,6 +285,7 @@ type BackgroundGitGate = {
 };
 
 const backgroundGitGate = new AsyncLocalStorage<BackgroundGitGate>();
+const gitCaller = new AsyncLocalStorage<string>();
 let launchObserver:
   | ((
       args: readonly string[],
@@ -292,6 +293,7 @@ let launchObserver:
       timestampMs: number,
       inWorker?: boolean,
       inBackgroundGate?: boolean,
+      caller?: string,
     ) => void)
   | undefined;
 let queuedObserver: ((args: readonly string[]) => void) | undefined;
@@ -341,6 +343,11 @@ export function withBackgroundGitGate<T>(
   return backgroundGitGate.run(normalized, fn);
 }
 
+/** Tags nested Git launches with an independent caller label for diagnostics. */
+export function withGitCaller<T>(caller: string, fn: () => Promise<T>): Promise<T> {
+  return gitCaller.run(caller, fn);
+}
+
 /** Test-only hook observing `runGitProcess` launches after any pacing gate and abort check. */
 export function setGitProcessLaunchObserver(
   observer:
@@ -350,6 +357,7 @@ export function setGitProcessLaunchObserver(
         timestampMs: number,
         inWorker?: boolean,
         inBackgroundGate?: boolean,
+        caller?: string,
       ) => void)
     | undefined,
   onQueued?: (args: readonly string[]) => void,
@@ -376,6 +384,7 @@ function abortError(signal: AbortSignal): Error {
 type PendingRunnerCall = {
   args: readonly string[];
   cmd: string;
+  caller?: string;
   cancelEventHandle?: WindowsHandle;
   signal?: AbortSignal;
   onAbort?: () => void;
@@ -469,7 +478,7 @@ function ensureGitRunner(): GitRunnerHandle {
     if ("launched" in reply) {
       const entry = pending.get(reply.launched);
       if (entry) {
-        launchObserver?.(entry.args, entry.signal, reply.at, true, true);
+        launchObserver?.(entry.args, entry.signal, reply.at, true, true, entry.caller);
       }
       return;
     }
@@ -609,7 +618,16 @@ async function runGitInWindowsWorker(
         sendCancel();
       }
     };
-    handle.pending.set(id, { args, cmd, cancelEventHandle, signal, onAbort, resolve, reject });
+    handle.pending.set(id, {
+      args,
+      cmd,
+      caller: gitCaller.getStore(),
+      cancelEventHandle,
+      signal,
+      onAbort,
+      resolve,
+      reject,
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       handle.runner.postMessage({
@@ -682,7 +700,7 @@ export async function runGitProcess(
           process.kill(-pid, "SIGTERM");
         },
         onLaunch: () => {
-          launchObserver?.(args, signal, Date.now(), false, Boolean(gate));
+          launchObserver?.(args, signal, Date.now(), false, Boolean(gate), gitCaller.getStore());
         },
       },
       { file, args, env, maxBuffer, timeoutMs, ownGroup },

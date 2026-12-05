@@ -12,7 +12,7 @@ import {
 import type { Scheduler } from "../orchestrator/scheduler";
 import type { TypedWake } from "../orchestrator/wakes";
 import type { ScheduleRecord } from "../storage/scheduleStore";
-import { isGitWorkerFailure, withBackgroundGitGate } from "../workspace/gitProcess";
+import { isGitWorkerFailure, withBackgroundGitGate, withGitCaller } from "../workspace/gitProcess";
 import { projectFaultWords } from "./faultWords";
 import { commitsLanded, commitsTouching, readProjectFolder } from "./readFolder";
 
@@ -444,7 +444,8 @@ export class ProjectFileRules {
       reading.again = again;
       return again.done;
     }
-    const runBody = () => this.readOnce(repoId, reading, ask.fetch, ask.signal);
+    const runBody = () =>
+      withGitCaller("project-files", () => this.readOnce(repoId, reading, ask.fetch, ask.signal));
     const run = (
       ask.signal
         ? withBackgroundGitGate(

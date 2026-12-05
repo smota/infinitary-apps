@@ -503,22 +503,26 @@ export async function startApp(
       isFetch: boolean;
       inWorker: boolean;
       inBackgroundGate: boolean;
+      caller: string | undefined;
       timestampMs: number;
     }> = [];
     (globalThis as Record<string, unknown>).__infinitaryGitLaunches = trace;
-    setGitProcessLaunchObserver((args, _signal, timestampMs, inWorker, inBackgroundGate) => {
-      if (trace.length >= 200) trace.shift();
-      const repo = args[0] === "-C" ? args[1] : undefined;
-      const command = args[0] === "-C" ? args[2] : args[0];
-      trace.push({
-        repo,
-        command,
-        isFetch: args.includes("fetch"),
-        inWorker: Boolean(inWorker),
-        inBackgroundGate: Boolean(inBackgroundGate),
-        timestampMs,
-      });
-    });
+    setGitProcessLaunchObserver(
+      (args, _signal, timestampMs, inWorker, inBackgroundGate, caller) => {
+        if (trace.length >= 200) trace.shift();
+        const repo = args[0] === "-C" ? args[1] : undefined;
+        const command = args[0] === "-C" ? args[2] : args[0];
+        trace.push({
+          repo,
+          command,
+          isFetch: args.includes("fetch"),
+          inWorker: Boolean(inWorker),
+          inBackgroundGate: Boolean(inBackgroundGate),
+          caller,
+          timestampMs,
+        });
+      },
+    );
   }
   const relaunchWith = (args: string[], execPath?: string) => {
     if (!isolatedUserDataDir) app.relaunch({ args, ...(execPath ? { execPath } : {}) });
