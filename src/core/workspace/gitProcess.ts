@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { isMainThread, Worker } from "node:worker_threads";
+import { readWindowsTable } from "../placed/windowsProcesses";
 import { hostPlatform } from "../platform";
 
 export class GitWorkerFailureError extends Error {
@@ -360,25 +361,38 @@ parentPort.on("message", (msg) => {
             resolveSlot();
             return;
           }
+          let settled = false;
+          let slotReleased = false;
+          const releaseSlot = () => {
+            if (slotReleased) return;
+            slotReleased = true;
+            resolveSlot();
+          };
           const stop = runSubprocess(
             {
               spawn,
               killGroup: () => {},
               onLaunch: (pid) => {
                 lastSpawnAt = Date.now();
-                if (observeLaunch) parentPort.postMessage({ launched: id, at: lastSpawnAt, pid });
-                resolveSlot();
+                if (pid !== undefined) {
+                  parentPort.postMessage({ launched: id, at: lastSpawnAt, pid });
+                }
+                releaseSlot();
               },
             },
             { file, args, env, maxBuffer, timeoutMs, ownGroup: false },
             (result) => {
+              settled = true;
               active.delete(id);
+              releaseSlot();
               parentPort.postMessage(
                 "stdout" in result ? { id, stdout: result.stdout } : { id, error: result.error },
               );
             },
           );
-          active.set(id, stop);
+          if (!settled) {
+            active.set(id, stop);
+          }
         };
         const delayMs = typeof paceMs === "number" ? paceMs : 45;
         const waitMs = Math.max(0, delayMs - (Date.now() - lastSpawnAt));
@@ -386,7 +400,15 @@ parentPort.on("message", (msg) => {
           startRun();
         } else {
           if (observeQueue) parentPort.postMessage({ queued: id });
-          setTimeout(startRun, waitMs);
+          const timer = setTimeout(() => {
+            active.delete(id);
+            startRun();
+          }, waitMs);
+          active.set(id, () => {
+            clearTimeout(timer);
+            active.delete(id);
+            startRun();
+          });
         }
       }),
   );
@@ -396,6 +418,8 @@ parentPort.on("message", (msg) => {
 type PendingWorkerCall = {
   args: readonly string[];
   cmd: string;
+  submittedAt: number;
+  launchedAt?: number;
   pid?: number;
   signal?: AbortSignal;
   onAbort?: () => void;
@@ -427,6 +451,7 @@ function ensureGitWorker(): GitWorkerHandle {
       const entry = pending.get(reply.launched);
       if (entry) {
         entry.pid = reply.pid;
+        entry.launchedAt = reply.at;
         launchObserver?.(entry.args, entry.signal, reply.at, true);
       }
       return;
@@ -456,13 +481,23 @@ function ensureGitWorker(): GitWorkerHandle {
   });
   const failAll = (caught: Error) => {
     if (currentGitWorker === handle) currentGitWorker = undefined;
+    const table = pending.size > 0 && hostPlatform() === "win32" ? readWindowsTable() : null;
     for (const [id, entry] of pending) {
       pending.delete(id);
-      if (entry.pid !== undefined) {
-        try {
-          process.kill(entry.pid, "SIGTERM");
-        } catch {
-          // Child already exited.
+      if (entry.pid !== undefined && table) {
+        const row = table.find((item) => item.pid === entry.pid);
+        const launchedAt = entry.launchedAt ?? Date.now();
+        const isOwned =
+          row !== undefined &&
+          row.parent === process.pid &&
+          (row.bornMs === undefined ||
+            (row.bornMs >= entry.submittedAt - 2_000 && row.bornMs <= launchedAt + 2_000));
+        if (isOwned) {
+          try {
+            process.kill(entry.pid, "SIGTERM");
+          } catch {
+            // Child already exited.
+          }
         }
       }
       if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
@@ -524,7 +559,8 @@ function runGitInWindowsWorker(
         // Worker is already shutting down; its exit/error handler settles pending calls.
       }
     };
-    handle.pending.set(id, { args, cmd, signal, onAbort, resolve, reject });
+    const submittedAt = Date.now();
+    handle.pending.set(id, { args, cmd, submittedAt, signal, onAbort, resolve, reject });
     handle.worker.ref();
     signal?.addEventListener("abort", onAbort, { once: true });
     try {

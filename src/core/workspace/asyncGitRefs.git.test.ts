@@ -561,6 +561,72 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     }
     await expect(workspace.dispatchBase(bareFmt, "origin", { fetch: false })).rejects.toThrow();
 
+    // Commented non-zero `repositoryformatversion = 2 # comment` must also defer to Git.
+    const { clone: commentFmt, sha: commentFmtSha } = await initRemoteAndClone("main");
+    await git(commentFmt, ["pack-refs", "--all"]);
+    expect(await workspace.dispatchBase(commentFmt, "origin", { fetch: false })).toEqual({
+      sha: commentFmtSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    const commentFmtSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(commentFmt, commentFmtSha)
+        : undefined;
+    appendFileSync(
+      join(commentFmt, ".git", "config"),
+      "\n[core]\n\trepositoryformatversion = 2 # unsupported\n",
+    );
+    if (commentFmtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(commentFmt, "origin", {
+          objectsKey: commentFmtSnap.objectsKey,
+          oids: new Map([[commentFmtSha, commentFmtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(commentFmt, "origin", { fetch: false })).rejects.toThrow();
+
+    // Linked worktree `.git` pointer without `gitdir: ` prefix or with extra content must defer to Git.
+    const { clone: mainForWt, sha: wtSha } = await initRemoteAndClone("main");
+    await git(mainForWt, ["pack-refs", "--all"]);
+    const wtDir = join(scratchDir("infinitary-fast-refs-wt-"), "wt");
+    await git(mainForWt, ["worktree", "add", "--detach", wtDir, "HEAD"]);
+    expect(await workspace.dispatchBase(wtDir, "origin", { fetch: false })).toEqual({
+      sha: wtSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    const wtDotGit = join(wtDir, ".git");
+    const wtOriginal = readFileSync(wtDotGit, "utf8");
+    const wtGitDir = wtOriginal.replace(/^gitdir:\s*/, "").trim();
+    const wtSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(wtDir, wtSha)
+        : undefined;
+    rmSync(wtDotGit, { force: true });
+    writeFileSync(wtDotGit, `gitdir:${wtGitDir}\n`);
+    if (wtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(wtDir, "origin", {
+          objectsKey: wtSnap.objectsKey,
+          oids: new Map([[wtSha, wtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(wtDir, "origin", { fetch: false })).rejects.toThrow();
+    rmSync(wtDotGit, { force: true });
+    writeFileSync(wtDotGit, `gitdir: ${wtGitDir}\nextra trailing line\n`);
+    if (wtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(wtDir, "origin", {
+          objectsKey: wtSnap.objectsKey,
+          oids: new Map([[wtSha, wtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(wtDir, "origin", { fetch: false })).rejects.toThrow();
+
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");
     await git(badPack, ["pack-refs", "--all"]);

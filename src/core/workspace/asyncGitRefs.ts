@@ -7,7 +7,7 @@ const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/;
 const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const REPO_FORMAT_VERSION_PATTERN =
-  /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*|\s*(?:[#;].*)?)$/i;
+  /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -199,8 +199,8 @@ async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLay
 
   const content = await readTextStrict(dotGit, signal);
   if (!content || signal?.aborted) return undefined;
-  const firstLine = content.split(/\r?\n/, 1)[0] ?? "";
-  const rawDir = firstLine.match(/^gitdir:\s*(.+)$/)?.[1]?.trim();
+  const match = content.match(/^gitdir: ([^\r\n]+)(?:\r?\n)?$/);
+  const rawDir = match?.[1]?.trim();
   if (!rawDir) return undefined;
   const gitDir = resolve(repo, rawDir);
   const common = await readTextStrict(join(gitDir, "commondir"), signal);

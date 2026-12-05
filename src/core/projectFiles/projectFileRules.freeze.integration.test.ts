@@ -186,9 +186,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
     // Pass 2 (steady-state minute pass): 0 git spawns on POSIX; Windows worker launches off the main thread.
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
-    const pass2Launches: Array<{ inWorker: boolean | undefined; at: number }> = [];
-    gitProcess.setGitProcessLaunchObserver((_args, _signal, at, inWorker) => {
-      pass2Launches.push({ inWorker, at });
+    const pass2Launches: Array<{
+      inWorker: boolean | undefined;
+      at: number;
+      args: readonly string[];
+    }> = [];
+    gitProcess.setGitProcessLaunchObserver((args, _signal, at, inWorker) => {
+      pass2Launches.push({ inWorker, at, args });
     });
     cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
     const pass2Open = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
@@ -203,6 +207,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     } else {
       expect(pass2Launches.length).toBeGreaterThan(0);
       expect(pass2Launches.every((launch) => launch.inWorker === true)).toBe(true);
+      expect(pass2Launches.some((launch) => launch.args.includes("fetch"))).toBe(false);
       for (let i = 1; i < pass2Launches.length; i += 1) {
         const current = pass2Launches[i];
         const previous = pass2Launches[i - 1];
@@ -956,7 +961,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       const secondQueued = gitProcess.withBackgroundGitGate(
         {
           wait: async () => {},
-          paceMs: () => 500,
+          paceMs: () => 60_000,
         },
         () =>
           gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "--short", "HEAD"], {
@@ -1063,9 +1068,29 @@ describe("ProjectFileRules minute-pass stalls", () => {
       expect(overflowErr).toMatchObject({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
       expect((overflowErr as { killed?: boolean }).killed).toBeUndefined();
 
-      // Overlap in-flight work with worker termination and immediate replacement work so the old
-      // worker settles its own pending call with GitWorkerFailureError, reaps its child, and
-      // does not affect the replacement worker.
+      const [syncThrowResult, syncHealthySibling] = await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          Promise.allSettled([
+            gitProcess.runGitProcess("git", ["\0"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+            gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+          ]),
+      );
+      expect(syncThrowResult.status).toBe("rejected");
+      expect(syncHealthySibling).toMatchObject({ status: "fulfilled" });
+      expect(syncHealthySibling.status === "fulfilled" ? syncHealthySibling.value.trim() : "").toBe(
+        repo.sha,
+      );
+
+      // Overlap in-flight work with worker termination and immediate replacement work with launch
+      // observation disabled so production child-PID ownership is exercised.
+      gitProcess.setGitProcessLaunchObserver(undefined);
       const victimPidFile = join(scratchDir("infinitary-victim-pid-"), "pid.txt");
       const victimTmpFile = `${victimPidFile}.tmp`;
       const victim = gitProcess.withBackgroundGitGate(
@@ -1124,7 +1149,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     },
   );
 
-  it("preserves prior approval state and retries the same head when history fails with GitWorkerFailureError", async () => {
+  it("preserves prior approval and settings state across minute sweeps when history fails with GitWorkerFailureError", async () => {
     const repo = await makeRepo(21, false);
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-wfail-ws-")));
     const db = freshDatabase();
@@ -1137,6 +1162,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
       now: () => Date.parse("2026-12-05T10:00:00Z"),
     });
 
+    const appliedSettings = new Map<string, { commit: string; settings: unknown }>();
+    const pendingSettings = new Map<string, unknown>();
     const reader = new ProjectFileRules({
       scheduler,
       repositories: () => [repo],
@@ -1147,15 +1174,38 @@ describe("ProjectFileRules minute-pass stalls", () => {
       notify: () => {},
       now: () => Date.parse("2026-12-05T10:00:00Z"),
       zone: () => "UTC",
+      settings: {
+        applied: (repoId) => appliedSettings.get(repoId) as never,
+        apply: (repoId, commit, settings) => {
+          appliedSettings.set(repoId, { commit, settings: settings as never });
+          pendingSettings.delete(repoId);
+        },
+        wait: (repoId, pending) => {
+          if (pending) pendingSettings.set(repoId, pending);
+          else pendingSettings.delete(repoId);
+        },
+      },
     });
     cleanups.push(() => reader.stop());
 
-    const initialSha = repo.sha;
+    writeFileSync(
+      join(repo.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Initial scope." }),
+    );
+    const initialSha = await commitRule(repo.path, 21, 60, "Initial with settings.");
+    await git(repo.path, ["push", "-q", "origin", "main"]);
+    repo.sha = initialSha;
     await reader.read(repo.id, { fetch: false });
+    await reader.applySettings(repo.id, initialSha);
+    expect(appliedSettings.get(repo.id)?.commit).toBe(initialSha);
     const checkRule = scheduler.fileRules(repo.id)[0];
     if (!checkRule) throw new Error("Expected initial rule");
     scheduler.update(checkRule.id, {}, { enable: true });
 
+    writeFileSync(
+      join(repo.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Updated after worker failure." }),
+    );
     const nextSha = await commitRule(repo.path, 21, 60, "Updated after worker failure.");
     await git(repo.path, ["push", "-q", "origin", "main"]);
     repo.sha = nextSha;
@@ -1172,14 +1222,35 @@ describe("ProjectFileRules minute-pass stalls", () => {
         return realRunGit(file, args, options);
       });
 
-    // Interrupted read must keep prior commit, record no invalid fault, and retry nextSha on the next pass.
-    await reader.read(repo.id, { fetch: false });
+    // Interrupted minute sweep must keep prior commit and settings, record no invalid fault, and retry nextSha on the next sweep.
+    let firstSweepDone = false;
+    const originalHeadCount = { count: 0 };
+    reader.tick();
+    await expect
+      .poll(
+        () => {
+          if (!failRevList) firstSweepDone = true;
+          return firstSweepDone;
+        },
+        { timeout: 10_000, interval: 25 },
+      )
+      .toBe(true);
+    // Allow the interrupted sweep's catch handler to settle before checking state.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    void originalHeadCount;
     expect(reader.faults()).toEqual([]);
     expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
     expect(reader.pending(checkRule)).toBeUndefined();
+    expect(pendingSettings.size).toBe(0);
+    expect(appliedSettings.get(repo.id)?.commit).toBe(initialSha);
 
     spy.mockRestore();
-    await reader.read(repo.id, { fetch: false });
-    expect(reader.pending(checkRule)).toMatchObject({ commit: nextSha });
+    reader.tick();
+    await expect
+      .poll(() => reader.pending(checkRule)?.commit === nextSha && pendingSettings.has(repo.id), {
+        timeout: 10_000,
+        interval: 25,
+      })
+      .toBe(true);
   });
 });
