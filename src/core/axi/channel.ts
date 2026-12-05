@@ -548,16 +548,20 @@ export class AxiChannel {
     if (form.get("tool") === CREW_SHELL_PROGRAM) {
       const pid = Number(form.get("pid"));
       const groups = this.options.shellGroups;
+      const isAuthorized = () => this.byDigest.get(digestOf(key)) === grant;
       let kept = false;
-      if (groups && Number.isSafeInteger(pid) && pid > 0) {
-        kept = await claimShellGroup(groups, grant.taskId, pid).catch(() => false);
+      if (groups && Number.isSafeInteger(pid) && pid > 0 && isAuthorized()) {
+        kept = await claimShellGroup(groups, grant.taskId, pid, { isAuthorized }).catch(
+          () => false,
+        );
         if (!kept)
           console.warn(
-            `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
+            hostPlatform() === "win32"
+              ? `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the Windows shell command was refused`
+              : `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
           );
       }
-      const stillLive =
-        this.byDigest.get(digestOf(key)) === grant && (groups ? groups.isOpen(grant.taskId) : true);
+      const stillLive = isAuthorized() && (groups ? groups.isOpen(grant.taskId) : true);
       if (hostPlatform() === "win32" && (!kept || !stillLive)) {
         answer(
           failed(

@@ -232,7 +232,7 @@ export async function findFolderHolders(
         missingNamePids.push(row.pid);
       }
     }
-    if (missingNamePids.length > 0) {
+    if (missingNamePids.length > 0 && !winPlaces) {
       const places = await readWindowsPlaces(missingNamePids, { image: true });
       if (places) {
         for (const [pid, place] of places) {

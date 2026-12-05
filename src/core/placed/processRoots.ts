@@ -4,11 +4,13 @@ export type ProcessGroupOwner = { owner: string; started: string };
 export class ProcessRoots {
   private readonly roots = new Map<number, string>();
   private readonly rootBirths = new Map<number, string>();
+  private readonly rootAddedAt = new Map<number, number>();
   private readonly groups = new Map<number, ProcessGroupOwner>();
   private readonly protectedRoots = new Set<number>();
 
   add(pid: number, owner: string, protect = false, started?: string): () => void {
     this.roots.set(pid, owner);
+    this.rootAddedAt.set(pid, Date.now());
     if (started) this.rootBirths.set(pid, started);
     else this.rootBirths.delete(pid);
     if (protect) this.protectedRoots.add(pid);
@@ -16,12 +18,21 @@ export class ProcessRoots {
       if (this.roots.get(pid) !== owner) return;
       this.roots.delete(pid);
       this.rootBirths.delete(pid);
+      this.rootAddedAt.delete(pid);
       this.protectedRoots.delete(pid);
     };
   }
 
+  setStarted(pid: number, owner: string, started: string): void {
+    if (this.roots.get(pid) === owner) this.rootBirths.set(pid, started);
+  }
+
   startedOf(pid: number): string | undefined {
     return this.rootBirths.get(pid);
+  }
+
+  addedAtOf(pid: number): number | undefined {
+    return this.rootAddedAt.get(pid);
   }
 
   protected(): ReadonlySet<number> {

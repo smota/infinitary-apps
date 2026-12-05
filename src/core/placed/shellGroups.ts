@@ -75,6 +75,15 @@ export class ShellGroups {
     return shell && this.open(shell.owner) ? { ...shell } : undefined;
   }
 
+  /** Retains a verified job directly in closed-task cleanup when close raced with assignment. */
+  retainClosed(group: number, owner: string, started?: string): void {
+    const kept = this.closed.get(owner) ?? [];
+    if (!kept.some((entry) => entry.group === group && entry.started === started)) {
+      kept.push({ group, ...(started ? { started } : {}) });
+      this.closed.set(owner, kept);
+    }
+  }
+
   forgetClosed(owners: Iterable<string>): void {
     for (const owner of owners) {
       if (this.open(owner)) continue;
@@ -143,7 +152,8 @@ export function shellGroupsOf(tasks: Pick<TaskService, "get" | "onChange">): She
  * everything the command starts is in.
  */
 export async function claimShellGroup(
-  groups: Pick<ShellGroups, "add"> & Partial<Pick<ShellGroups, "isOpen" | "hasConflict">>,
+  groups: Pick<ShellGroups, "add"> &
+    Partial<Pick<ShellGroups, "isOpen" | "hasConflict" | "retainClosed">>,
   owner: string,
   pid: number,
   options: {
@@ -151,6 +161,7 @@ export async function claimShellGroup(
     read?: () => Promise<ProcessReading[] | null>;
     platform?: NodeJS.Platform;
     taskRoots?: ReadonlyMap<number, string>;
+    isAuthorized?: () => boolean;
     jobs?: {
       leadOwn: (
         pid: number,
@@ -160,39 +171,56 @@ export async function claimShellGroup(
     };
   } = {},
 ): Promise<boolean> {
-  if (groups.isOpen && !groups.isOpen(owner)) return false;
   const platform = options.platform ?? hostPlatform();
+  if (platform === "win32" && groups.isOpen && !groups.isOpen(owner)) return false;
+  if (platform === "win32" && options.isAuthorized && !options.isAuthorized()) return false;
   const rows = await (options.read ?? (platform === "win32" ? readWindowsTable : readProcesses))();
   if (!rows) return false;
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const row = byPid.get(pid);
   if (!row || row.exited) return false;
-  const protectedRoots = processRoots.protected();
-  const matchesTaskLineage = (targetPid: number, requireOwnerRoot: boolean): boolean => {
-    if (protectedRoots.has(targetPid)) return false;
-    const roots = options.taskRoots ?? processRoots.read();
-    let matchedOwner = false;
-    for (const [rootPid, rootOwner] of roots) {
-      const inSubtree = targetPid === rootPid || descendsFrom(targetPid, rootPid, byPid) === true;
-      if (!inSubtree) continue;
-      if (rootOwner !== owner) return false;
-      const expectedBirth = options.taskRoots ? undefined : processRoots.startedOf(rootPid);
-      const liveRoot = byPid.get(rootPid);
-      if (expectedBirth && (!liveRoot || liveRoot.exited || liveRoot.started !== expectedBirth)) {
-        continue;
-      }
-      matchedOwner = true;
-    }
-    return requireOwnerRoot ? matchedOwner : true;
-  };
   if (platform === "win32") {
     if (!row.started) return false;
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
-    if (!matchesTaskLineage(pid, true)) return false;
+    const protectedRoots = processRoots.protected();
+    if (protectedRoots.has(pid)) return false;
+    const roots = options.taskRoots ?? processRoots.read();
+    let matchedOwner = false;
+    for (const [rootPid, rootOwner] of roots) {
+      const inSubtree = pid === rootPid || descendsFrom(pid, rootPid, byPid) === true;
+      if (!inSubtree) continue;
+      if (rootOwner !== owner) return false;
+      const liveRoot = byPid.get(rootPid);
+      if (!liveRoot || liveRoot.exited || !liveRoot.started) continue;
+      if (!options.taskRoots) {
+        const expectedBirth = processRoots.startedOf(rootPid);
+        if (expectedBirth) {
+          if (liveRoot.started !== expectedBirth) continue;
+        } else {
+          const addedAt = processRoots.addedAtOf(rootPid);
+          if (
+            liveRoot.bornMs !== undefined &&
+            addedAt !== undefined &&
+            liveRoot.bornMs + 2000 < addedAt
+          ) {
+            continue;
+          }
+        }
+      }
+      matchedOwner = true;
+    }
+    if (!matchedOwner) return false;
     if (groups.hasConflict?.(pid, owner, row.started)) return false;
+    if (groups.isOpen && !groups.isOpen(owner)) return false;
+    if (options.isAuthorized && !options.isAuthorized()) return false;
     const result = await (options.jobs ?? windowsJobs).leadOwn(pid, row.started, rows);
     if (!result) return false;
-    if (groups.isOpen && !groups.isOpen(owner)) return false;
+    const stillOpen = !groups.isOpen || groups.isOpen(owner);
+    const stillAuthorized = !options.isAuthorized || options.isAuthorized();
+    if (!stillOpen || !stillAuthorized) {
+      groups.retainClosed?.(pid, owner, result.started);
+      return false;
+    }
     try {
       groups.add(pid, owner, result.started);
     } catch {
@@ -205,12 +233,6 @@ export async function claimShellGroup(
     return false;
   if (!leader.started) return false;
   if (descendsFrom(leader.pid, options.appPid ?? process.pid, byPid) !== true) return false;
-  if (!matchesTaskLineage(leader.pid, false)) return false;
-  if (groups.hasConflict?.(leader.pid, owner, leader.started)) return false;
-  try {
-    groups.add(leader.pid, owner, leader.started);
-  } catch {
-    return false;
-  }
+  groups.add(leader.pid, owner, leader.started);
   return true;
 }

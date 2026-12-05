@@ -228,7 +228,7 @@ The account stays the only boundary on the computer (`docs/connection.md`, "Read
 - a program that starts a process group of its own, as setsid and tmux do, once the program that started it has ended;
 - a program a crewmate hands to the system to start, such as through launchd or another app;
 - a program left running from before the app last started, whose shell's group the app no longer keeps;
-- on Windows, a program a shell started when Windows had given the shell a number whose earlier job still held a program, since the app makes no second job under that number (`docs/heavy-runs.md`, "On Windows");
+- on Windows, controlled Pi and Claude shells refuse to launch the command when job assignment fails (for example, if Windows gave the shell a number whose earlier job still held a program, `docs/heavy-runs.md`, "On Windows", or if the channel claim fails);
 - a program a Claude crewmate's shell left running when the person set their own `CLAUDE_CODE_SHELL_PREFIX`, which the app keeps, or on macOS and Linux when the program could not tell the app in time, since the command runs either way there;
 - the local door's connection path, which the window uses and which admits by the door's key alone.
 

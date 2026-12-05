@@ -3,7 +3,6 @@ import {
   type Options,
   SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 } from "@anthropic-ai/claude-agent-sdk";
-import { hostPlatform } from "../platform";
 import { compactionNow, SESSION_COMPACTION } from "../session/compaction";
 import type { SessionCompaction, SessionSpec } from "../session/session";
 import type { BoundTool } from "../session/tools";
@@ -276,11 +275,10 @@ export function claudeSessionOptions(input: ClaudeSessionOptionsInput): Options 
     return {
       cwd: spec.cwd,
       // The app spawns the client, so the session knows when it has exited;
-      // a coding session's client is its task's process root on macOS and
-      // Linux.
+      // a coding session's client is its task's process root.
       spawnClaudeCodeProcess: claudeClientSpawn({
         stderr: input.stderr,
-        ...(coding && hostPlatform() !== "win32" ? { owner: spec.owner } : {}),
+        ...(coding ? { owner: spec.owner } : {}),
         ...(input.exit ? { exit: input.exit } : {}),
       }),
       // The account's own login and nothing ambient, none of the

@@ -199,6 +199,7 @@ describe("a Claude crewmate's shell on Windows", () => {
     const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
       appPid: WIN_APP,
       platform: "win32",
+      taskRoots: new Map([[11208, "task-w"]]),
       read: async () => winRows(11208),
       jobs: {
         leadOwn: async (pid, started) => {
@@ -221,6 +222,7 @@ describe("a Claude crewmate's shell on Windows", () => {
     await claimShellGroup(groups, "task-w", WIN_SHELL, {
       appPid: WIN_APP,
       platform: "win32",
+      taskRoots: new Map([[11208, "task-w"]]),
       read: async () => winRows(11208),
       jobs: { leadOwn: async (_pid, started) => (started ? { started, adopted: true } : undefined) },
     });
@@ -254,6 +256,7 @@ describe("a Claude crewmate's shell on Windows", () => {
     const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
       appPid: WIN_APP,
       platform: "win32",
+      taskRoots: new Map([[11208, "task-w"]]),
       read: async () => {
         readCount += 1;
         return rows;
@@ -275,6 +278,7 @@ describe("a Claude crewmate's shell on Windows", () => {
     const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
       appPid: WIN_APP,
       platform: "win32",
+      taskRoots: new Map([[11208, "task-w"]]),
       read: async () => winRows(11208),
       jobs: {
         leadOwn: async (_pid, started) => (started ? { started, adopted: false } : undefined),
@@ -296,7 +300,41 @@ describe("a Claude crewmate's shell on Windows", () => {
       await claimShellGroup(groups, "task-w", WIN_SHELL, {
         appPid: WIN_APP,
         platform: "win32",
+        taskRoots: new Map([[11208, "task-w"]]),
         read: async () => winRows(7720),
+        jobs: {
+          leadOwn: async (_pid, started) => {
+            asked += 1;
+            return started ? { started, adopted: true } : undefined;
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(asked).toBe(0);
+    // Missing or foreign task roots on Windows are refused before leadOwn.
+    expect(
+      await claimShellGroup(groups, "task-w", WIN_SHELL, {
+        appPid: WIN_APP,
+        platform: "win32",
+        taskRoots: new Map([[11208, "other-task"]]),
+        read: async () => winRows(11208),
+        jobs: {
+          leadOwn: async (_pid, started) => {
+            asked += 1;
+            return started ? { started, adopted: true } : undefined;
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(asked).toBe(0);
+    // Conflicting open owner on the same group is refused before leadOwn.
+    groups.add(WIN_SHELL, "other-task", WIN_SHELL_BIRTH);
+    expect(
+      await claimShellGroup(groups, "task-w", WIN_SHELL, {
+        appPid: WIN_APP,
+        platform: "win32",
+        taskRoots: new Map([[11208, "task-w"]]),
+        read: async () => winRows(11208),
         jobs: {
           leadOwn: async (_pid, started) => {
             asked += 1;
@@ -308,14 +346,36 @@ describe("a Claude crewmate's shell on Windows", () => {
     expect(asked).toBe(0);
     // Windows gave an ended shell's number to this program while its job still
     // holds what that shell left running: the job leads no new group.
+    const emptyGroups = new ShellGroups();
     expect(
-      await claimShellGroup(groups, "task-w", WIN_SHELL, {
+      await claimShellGroup(emptyGroups, "task-w", WIN_SHELL, {
         appPid: WIN_APP,
         platform: "win32",
+        taskRoots: new Map([[11208, "task-w"]]),
         read: async () => winRows(11208),
         jobs: { leadOwn: async () => undefined },
       }),
     ).toBe(false);
+    expect(emptyGroups.of(WIN_SHELL)).toBeUndefined();
+  });
+
+  it("retains an already-assigned Windows job for close if its task closes while leadOwn runs", async () => {
+    let open = true;
+    const groups = new ShellGroups(() => open);
+    const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
+      appPid: WIN_APP,
+      platform: "win32",
+      taskRoots: new Map([[11208, "task-w"]]),
+      read: async () => winRows(11208),
+      jobs: {
+        leadOwn: async (_pid, started) => {
+          open = false;
+          return started ? { started, adopted: true } : undefined;
+        },
+      },
+    });
+    expect(claimed).toBe(false);
     expect(groups.of(WIN_SHELL)).toBeUndefined();
+    expect(groups.jobsForClose("task-w")).toEqual([{ group: WIN_SHELL, started: WIN_SHELL_BIRTH }]);
   });
 });

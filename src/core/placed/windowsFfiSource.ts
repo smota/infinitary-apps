@@ -361,38 +361,46 @@ function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapsho
 }
 
 function readTableWithJobs(activeJobs) {
-  const raw = queryRawTable();
-  if (!raw) return null;
-  const rows = normalizeTable(raw);
-  if (!activeJobs || activeJobs.length === 0) {
-    return { rows, endedLeaders: [], lists: [] };
-  }
   const nativeApi = system();
-  const byPid = new Map(rows.map((row) => [row.pid, row]));
-  const endedLeaders = [];
-  const lists = [];
-  for (const jobSpec of activeJobs) {
-    const job = nativeApi.openJob(C.JOB_ACCESS, 0, jobSpec.jobName);
-    if (!job) return null;
-    try {
-      const pids = jobMembers(job);
-      if (!pids) return null;
-      if (pids.length === 0) {
-        endedLeaders.push({ leader: jobSpec.leader, started: jobSpec.started });
-      } else {
-        for (const pid of pids) {
-          const row = byPid.get(pid);
-          if (!row || !row.started) continue;
-          const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
-          if (held === undefined || held !== row.started) return null;
-        }
-        lists.push([jobSpec.leader, pids]);
-      }
-    } finally {
-      nativeApi.closeHandle(job);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const raw = queryRawTable();
+    if (!raw) return null;
+    const rows = normalizeTable(raw);
+    if (!activeJobs || activeJobs.length === 0) {
+      return { rows, endedLeaders: [], lists: [] };
     }
+    const byPid = new Map(rows.map((row) => [row.pid, row]));
+    const endedLeaders = [];
+    const lists = [];
+    let missingMember = false;
+    for (const jobSpec of activeJobs) {
+      const job = nativeApi.openJob(C.JOB_ACCESS, 0, jobSpec.jobName);
+      if (!job) return null;
+      try {
+        const pids = jobMembers(job);
+        if (!pids) return null;
+        if (pids.length === 0) {
+          endedLeaders.push({ leader: jobSpec.leader, started: jobSpec.started });
+        } else {
+          for (const pid of pids) {
+            const row = byPid.get(pid);
+            if (!row || !row.started) {
+              missingMember = true;
+              break;
+            }
+            const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
+            if (held === undefined || held !== row.started) return null;
+          }
+          if (missingMember) break;
+          lists.push([jobSpec.leader, pids]);
+        }
+      } finally {
+        nativeApi.closeHandle(job);
+      }
+    }
+    if (!missingMember) return { rows, endedLeaders, lists };
   }
-  return { rows, endedLeaders, lists };
+  return null;
 }
 
 port.onMessage((msg) => {

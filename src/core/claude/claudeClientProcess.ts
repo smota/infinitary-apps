@@ -1,6 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import { processRoots } from "../placed/processRoots";
+import { readWindowsPlaces } from "../placed/workingFolders";
+import { hostPlatform } from "../platform";
 
 /**
  * The Claude client a session's query runs, spawned by the app through the
@@ -62,7 +64,17 @@ export function claudeClientSpawn(input: {
     });
     input.exit?.watch(child);
     if (input.owner !== undefined && child.pid) {
-      const release = processRoots.add(child.pid, input.owner, true);
+      const pid = child.pid;
+      const owner = input.owner;
+      const release = processRoots.add(pid, owner, true);
+      if (hostPlatform() === "win32") {
+        void readWindowsPlaces([pid])
+          .then((places) => {
+            const started = places?.get(pid)?.started;
+            if (started) processRoots.setStarted(pid, owner, started);
+          })
+          .catch(() => {});
+      }
       child.once("exit", release);
     }
     child.stderr.setEncoding("utf8");

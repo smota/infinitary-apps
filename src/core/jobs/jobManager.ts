@@ -236,11 +236,12 @@ export class JobManager {
     });
     if (windows) child.stdin?.on("error", () => {});
     let disarmed = false;
+    let promoted = false;
     const disarm = () => {
       if (disarmed) return;
       disarmed = true;
       child.stdin?.end();
-      killGroup({ child, windows }, "SIGTERM");
+      if (!promoted) killGroup({ child, windows }, "SIGTERM");
     };
     const ownerPending = this.pending.get(input.ownerId) ?? new Map<string, () => void>();
     ownerPending.set(id, disarm);
@@ -276,6 +277,9 @@ export class JobManager {
           })
           .catch(() => {
             child.stdin?.end();
+          })
+          .finally(() => {
+            if (promoted) dropPending();
           });
       } else {
         shellEnded = this.options.shellGroups?.add(pid, input.ownerId);
@@ -320,6 +324,8 @@ export class JobManager {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       const becomeJob = () => {
+        promoted = true;
+        if (!leading) dropPending();
         this.limited.delete(shellId);
         if (becameJob || exited) return;
         becameJob = true;
