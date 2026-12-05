@@ -3,7 +3,9 @@ import { spawn } from "node:child_process";
 import { hostPlatform } from "../platform";
 
 const backgroundGitGate = new AsyncLocalStorage<() => Promise<void>>();
-let launchObserver: ((args: readonly string[], timestampMs: number) => void) | undefined;
+let launchObserver:
+  | ((args: readonly string[], signal: AbortSignal | undefined, timestampMs: number) => void)
+  | undefined;
 
 /**
  * Runs `fn` with a pacing gate invoked before every `runGitProcess` launch
@@ -18,7 +20,9 @@ export function withBackgroundGitGate<T>(
 
 /** Test-only hook observing `runGitProcess` launches after any pacing gate settles. */
 export function setGitProcessLaunchObserver(
-  observer: ((args: readonly string[], timestampMs: number) => void) | undefined,
+  observer:
+    | ((args: readonly string[], signal: AbortSignal | undefined, timestampMs: number) => void)
+    | undefined,
 ): void {
   launchObserver = observer;
 }
@@ -51,11 +55,11 @@ export async function runGitProcess(
   },
 ): Promise<string> {
   const gate = backgroundGitGate.getStore();
+  const { maxBuffer, timeoutMs, signal } = options;
   if (gate) {
     await gate();
   }
-  launchObserver?.(args, Date.now());
-  const { maxBuffer, timeoutMs, signal } = options;
+  launchObserver?.(args, signal, Date.now());
   const cmd = [file, ...args].join(" ");
   const ownGroup = (Boolean(timeoutMs) || signal !== undefined) && hostPlatform() !== "win32";
   return new Promise((resolve, reject) => {

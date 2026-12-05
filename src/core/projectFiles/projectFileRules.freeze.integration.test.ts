@@ -731,11 +731,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
     const retryHeld = new Promise<void>((resolve) => {
       onRetryHeld = resolve;
     });
+    let retrySignal: AbortSignal | undefined;
+    let sweepSignal: AbortSignal | undefined;
     const reader = new ProjectFileRules({
       scheduler,
       repositories: () => [retryRepo, sweepRepo],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
-      staggerTimeoutMs: 60,
+      staggerTimeoutMs: 500,
       head: async (repoDir, fetch, signal) => {
         if (repoDir === retryRepo.path && retryCalls !== -1) {
           retryCalls += 1;
@@ -744,11 +746,14 @@ describe("ProjectFileRules minute-pass stalls", () => {
               signal?.addEventListener("abort", () => resolve(), { once: true });
             });
           } else if (retryCalls === 3) {
+            retrySignal = signal;
             onRetryHeld?.();
             await new Promise<void>((resolve) => {
               releaseRetry = resolve;
             });
           }
+        } else if (repoDir === sweepRepo.path && retryCalls >= 1 && signal) {
+          sweepSignal = signal;
         }
         return (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
       },
@@ -771,34 +776,32 @@ describe("ProjectFileRules minute-pass stalls", () => {
     }
     retryCalls = 1;
 
-    // Commit updates on both repos (forcing `ls-tree`, `cat-file`, `rev-list`) and remove a
-    // loose object or rely on uncached commit so `head` fallback also runs if needed.
     retryRepo.sha = await commitRule(retryRepo.path, 18, 60, "Retry update.");
     await git(retryRepo.path, ["push", "-q", "origin", "main"]);
     sweepRepo.sha = await commitRule(sweepRepo.path, 19, 60, "Sweep update.");
     await git(sweepRepo.path, ["push", "-q", "origin", "main"]);
 
-    const launches: Array<{ cmd: string; at: number }> = [];
-    gitProcess.setGitProcessLaunchObserver((args, timestampMs) => {
-      launches.push({
-        cmd:
-          args.find((a) => !a.startsWith("-") && a !== retryRepo.path && a !== sweepRepo.path) ??
-          args[0] ??
-          "",
-        at: timestampMs,
-      });
+    const launches: Array<{
+      cmd: string;
+      signal: AbortSignal | undefined;
+      aborted: boolean;
+      at: number;
+    }> = [];
+    let releasedAtSweepLaunch = false;
+    gitProcess.setGitProcessLaunchObserver((args, signal, timestampMs) => {
+      const cmd =
+        args.find((a) => !a.startsWith("-") && a !== retryRepo.path && a !== sweepRepo.path) ??
+        args[0] ??
+        "";
+      launches.push({ cmd, signal, aborted: Boolean(signal?.aborted), at: timestampMs });
+      if (!releasedAtSweepLaunch && signal === sweepSignal && cmd === "ls-tree") {
+        releasedAtSweepLaunch = true;
+        releaseRetry?.();
+      }
     });
 
     reader.tick();
     await retryHeld;
-    // Release the held retry right as `sweepRepo` is running folder/history work so both compete at the gate.
-    releaseRetry?.();
-    await expect
-      .poll(() => scheduler.fileRules(retryRepo.id)[0]?.source?.commit, {
-        timeout: 10_000,
-        interval: 25,
-      })
-      .toBeDefined();
     await expect
       .poll(
         () => {
@@ -825,6 +828,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
       .toBe(sweepRepo.sha);
 
     gitProcess.setGitProcessLaunchObserver(undefined);
+    expect(releasedAtSweepLaunch).toBe(true);
+    expect(retrySignal).toBeDefined();
+    expect(sweepSignal).toBeDefined();
+    expect(sweepSignal?.aborted).toBe(false);
+    expect(launches.some((l) => l.signal === retrySignal)).toBe(true);
+    expect(launches.some((l) => l.signal === sweepSignal)).toBe(true);
+    expect(launches.every((l) => !l.aborted)).toBe(true);
     expect(launches.some((l) => l.cmd === "ls-tree")).toBe(true);
     expect(launches.some((l) => l.cmd === "cat-file")).toBe(true);
     expect(launches.some((l) => l.cmd === "rev-list")).toBe(true);

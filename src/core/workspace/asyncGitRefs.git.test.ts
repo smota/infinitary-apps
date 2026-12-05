@@ -57,8 +57,12 @@ async function probeReftableSupport(): Promise<boolean> {
   try {
     await git(probe, ["init", "-q", "--bare", "--ref-format=reftable"]);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (/unknown option.*ref-format|invalid.*ref-format|unsupported.*ref.*format/i.test(detail)) {
+      return false;
+    }
+    throw error;
   }
 }
 
@@ -398,10 +402,13 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     bigConfigSpy.mockRestore();
   });
 
-  it("defers real reftable repositories to git", async () => {
+  it("defers real reftable repositories to git", async (ctx) => {
     const supported = await probeReftableSupport();
     if (!supported) {
-      expect(process.env.INFINITARY_PERF_BUDGETS).not.toBe("1");
+      if (process.env.INFINITARY_PERF_BUDGETS === "1") {
+        throw new Error("Windows proof requires git with --ref-format=reftable support.");
+      }
+      ctx.skip();
       return;
     }
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-rt-app-")));
