@@ -91,6 +91,10 @@ function createNodeProcessSpawner(koffiPath: string): HostChildSpawner {
       const stop = (): void => {
         if (exited) return;
         killRequested = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
+        }
         let killed = false;
         try {
           killed = child.kill("SIGKILL");

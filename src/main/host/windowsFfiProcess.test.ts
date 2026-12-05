@@ -36,32 +36,13 @@ vi.mock("electron", () => ({
 
 import { createWindowsFfiProcessSpawner } from "./windowsFfiProcess";
 
-describe("WindowsFfiWorkerClient + createWindowsFfiProcessSpawner retirement", () => {
+describe("WindowsFfiWorkerClient + adapter retirement", () => {
   beforeEach(() => {
     forked.length = 0;
     nextFake.queue.length = 0;
   });
 
-  it("settles pre-spawn error without exit and recovers on next call", async () => {
-    const failed = new FakeUtilityChild();
-    const healthy = new FakeUtilityChild();
-    healthy.pid = 200;
-    nextFake.queue.push(failed, healthy);
-
-    const client = new WindowsFfiWorkerClient(200, createWindowsFfiProcessSpawner("fake.js"));
-    const first = client.readTable();
-    failed.emit("error", new Error("spawn failed"));
-    expect(await first).toBeNull();
-
-    const second = client.readTable();
-    expect(forked).toHaveLength(2);
-    const req = healthy.posted[0] as { id: number };
-    healthy.emit("message", { id: req.id, value: [] });
-    expect(await second).toEqual([]);
-    client.dispose();
-  });
-
-  it("holds the slot on post-spawn error and refused kill until exit, then recovers", async () => {
+  it("holds the slot on Electron fatal error and single-flight refused kill until exit, then recovers", async () => {
     const firstChild = new FakeUtilityChild();
     let killAttempts = 0;
     firstChild.killHandler = () => {
@@ -81,7 +62,7 @@ describe("WindowsFfiWorkerClient + createWindowsFfiProcessSpawner retirement", (
     firstChild.emit("error", new Error("fatal V8 error"));
     expect(forked).toHaveLength(1);
 
-    // Timeout triggers kill(), which returns false first, then true on retry.
+    // Timeout triggers kill(), which returns false first, then true on single-flight retry.
     expect(await first).toBeNull();
     const second = client.readTable();
     // Slot must still be held while firstChild has not emitted exit.

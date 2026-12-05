@@ -30,6 +30,10 @@ export function createWindowsFfiProcessSpawner(entryPath: string): HostChildSpaw
       const attemptKill = (): void => {
         if (exited) return;
         killRequested = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
+        }
         const killed = child.kill();
         if (!killed && !exited && (spawned || child.pid !== undefined)) {
           retryTimer = setTimeout(attemptKill, 50);
@@ -40,12 +44,10 @@ export function createWindowsFfiProcessSpawner(entryPath: string): HostChildSpaw
         spawned = true;
         if (killRequested && !exited) attemptKill();
       });
+      // Electron UtilityProcess emits `exit` after a fatal `error`; consume `error` so
+      // EventEmitter never throws, and retire only on `exit`.
+      child.on("error", () => {});
       child.once("exit", retire);
-      // Fatal V8 errors on an existing UtilityProcess emit `exit` afterwards;
-      // only a pre-spawn failure with no PID retires immediately.
-      child.once("error", () => {
-        if (!spawned && child.pid === undefined) retire(null);
-      });
       return {
         get pid() {
           return child.pid;

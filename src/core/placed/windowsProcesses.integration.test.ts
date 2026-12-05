@@ -113,8 +113,8 @@ function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -154,10 +154,17 @@ async function bundleStandInApp(dir: string): Promise<string> {
   const koffiForStandIn = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
   writeFileSync(
     preGrandScript,
-    `const koffi = require(${JSON.stringify(koffiForStandIn)});
+    `const net = require("node:net");
+const koffi = require(${JSON.stringify(koffiForStandIn)});
 const k32 = koffi.load("kernel32.dll");
 const getCurrentProcess = k32.func("void* __stdcall GetCurrentProcess()");
 const getProcessTimes = k32.func("int32_t __stdcall GetProcessTimes(void* p, _Out_ void* c, _Out_ void* e, _Out_ void* k, _Out_ void* u)");
+const ownerPort = Number(process.argv[2] || 0);
+if (ownerPort > 0) {
+  const s = net.connect(ownerPort, "127.0.0.1");
+  s.on("close", () => process.exit(0));
+  s.on("error", () => process.exit(0));
+}
 const cb = Buffer.alloc(8);
 if (!getProcessTimes(getCurrentProcess(), cb, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) process.exit(1);
 console.log(process.pid + " win:" + cb.readBigInt64LE(0).toString());
@@ -168,6 +175,7 @@ setInterval(() => {}, 1000);
     entry,
     `import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:net";
 import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
 import { readProcesses } from ${JSON.stringify(resolve(__dirname, "./processResources.ts"))};
 import { windowsFfiWorker } from ${JSON.stringify(resolve(__dirname, "./windowsFfiWorker.ts"))};
@@ -178,7 +186,15 @@ const jobsCount = windowsJobs.members()?.size ?? 0;
 const table = await readProcesses();
 const preGrandScript = ${JSON.stringify(preGrandScript)};
 let adoptedGrandchild = false;
-const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+const ownerSockets = new Set();
+const ownerServer = createServer((socket) => {
+  ownerSockets.add(socket);
+  socket.on("close", () => ownerSockets.delete(socket));
+});
+await new Promise((res) => ownerServer.listen(0, "127.0.0.1", res));
+const ownerAddr = ownerServer.address();
+const ownerPort = typeof ownerAddr === "object" && ownerAddr ? ownerAddr.port : 0;
+const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "," + JSON.stringify(String(ownerPort)) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
 let preGrand = 0;
 let preGrandStarted = "";
 try {
@@ -206,6 +222,8 @@ try {
     }
   } finally {
     try { preChild.kill(); } catch {}
+    for (const socket of ownerSockets) socket.destroy();
+    ownerServer.close();
   }
   if (stopRefused) throw new Error("standInApp failed to terminate preGrand");
 }
@@ -765,8 +783,56 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
           } catch {}
         }
       }
+      await Promise.all(
+        spawnedChildren.map((child) =>
+          child.exitCode !== null || child.signalCode !== null
+            ? Promise.resolve()
+            : once(child, "exit").catch(() => undefined),
+        ),
+      );
       if (!creatorClosed) closeHandle(creatorJob);
     }
+  });
+
+  it("settles a real Node spawn ENOENT immediately without waiting for timeout", async () => {
+    const startedAt = Date.now();
+    const client = new WindowsFfiWorkerClient(5_000, {
+      spawn: () => {
+        const child = spawn("nonexistent-windows-ffi-binary-xyz", [], {
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          windowsHide: true,
+        });
+        let exited = false;
+        let spawned = false;
+        const exitListeners: ((code: number | null) => void)[] = [];
+        const retire = (code: number | null): void => {
+          if (exited) return;
+          exited = true;
+          for (const listener of exitListeners) listener(code);
+        };
+        child.once("spawn", () => {
+          spawned = true;
+        });
+        child.once("exit", retire);
+        child.once("error", () => {
+          if (!spawned && child.pid === undefined) retire(null);
+        });
+        return {
+          pid: child.pid,
+          postMessage: () => {},
+          onMessage: (listener) => child.on("message", listener),
+          onExit: (listener) => {
+            exitListeners.push(listener);
+          },
+          kill: () => {
+            if (!exited && child.pid === undefined && !spawned) retire(null);
+          },
+        };
+      },
+    });
+    expect(await client.readTable()).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    client.dispose();
   });
 });
 
