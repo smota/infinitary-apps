@@ -84,7 +84,7 @@ function start(source: string, cwd?: string): { child: ChildProcess; first: Prom
 /** A loopback server that answers each connection's two ports. */
 async function listen(
   onConnection?: (socket: Socket) => void,
-): Promise<{ port: number; next: () => Promise<Socket> }> {
+): Promise<{ port: number; next: () => Promise<Socket>; close: () => void }> {
   const sockets: Socket[] = [];
   const waiting: ((socket: Socket) => void)[] = [];
   const server = createServer((socket) => {
@@ -106,6 +106,9 @@ async function listen(
       const ready = sockets.shift();
       return ready ? Promise.resolve(ready) : new Promise((resolve) => waiting.push(resolve));
     },
+    close: () => {
+      server.close();
+    },
   };
 }
 
@@ -118,18 +121,18 @@ function alive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
 /** A Node program, `probe.js`, that writes whether it has a console window a person could see, then runs on. */
-function writeProbe(dir: string): void {
+function writeProbe(dir: string, ownerPort?: number): void {
   const koffi = createRequire(import.meta.url)
     .resolve("koffi")
     .replace(/\\/g, "/");
   writeFileSync(
     join(dir, "probe.js"),
-    `const k=require(${JSON.stringify(koffi)});
+    `${ownerPort ? `const os=require('node:net').connect(${ownerPort},'127.0.0.1');os.on('close',()=>process.exit(0));os.on('error',()=>process.exit(0));` : ""}const k=require(${JSON.stringify(koffi)});
 const k32=k.load('kernel32.dll');
 const GetConsoleWindow=k32.func('void* __stdcall GetConsoleWindow()');
 const GetCurrentProcess=k32.func('void* __stdcall GetCurrentProcess()');
@@ -407,6 +410,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
           grandStillHolds = alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false;
         }
       } finally {
+        server.close();
         for (const socket of sockets) socket.destroy();
         if (child.exitCode === null && child.signalCode === null) {
           try {
@@ -563,7 +567,12 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
 
   it("keeps a program a Pi shell left running after the app that started it exits, until a stop ends it", async () => {
     const dir = scratchDir("infinitary-windows-outlive-");
-    writeProbe(dir);
+    const probeSockets = new Set<Socket>();
+    const probeOwner = await listen((socket) => {
+      probeSockets.add(socket);
+      socket.on("close", () => probeSockets.delete(socket));
+    });
+    writeProbe(dir, probeOwner.port);
     const app = await bundleStandInApp(dir);
     const node = process.execPath.replace(/\\/g, "/");
     const at = (name: string) => join(dir, name).replace(/\\/g, "/");
@@ -578,14 +587,15 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     child.stdout?.on("data", (chunk) => {
       output += chunk.toString();
     });
-    const [code] = await once(child, "exit");
-    await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
-    const left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
-      pid: number;
-      started: string;
-      visible: boolean;
-    };
+    let left: { pid: number; started: string; visible: boolean } | undefined;
     try {
+      const [code] = await once(child, "exit");
+      await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
+      left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
+        pid: number;
+        started: string;
+        visible: boolean;
+      };
       const parsed = JSON.parse(output.trim() || "null") ?? {};
       expect({ code, ...parsed }).toMatchObject({
         code: 0,
@@ -599,32 +609,37 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(left.visible).toBe(false);
       // The app has exited; a reading after that still finds the program.
       const rows = (await readProcesses()) ?? [];
-      expect(rows.some((row) => row.pid === left.pid)).toBe(true);
+      expect(rows.some((row) => row.pid === left?.pid)).toBe(true);
       expect(alive(left.pid)).toBe(true);
       // A stop of the closed task's leftovers ends it.
       const reading = await findFolderHolders([dir], { protectDescendants: false });
       const holder =
         reading.status === "checked"
-          ? reading.holders.find((row) => row.pid === left.pid)
+          ? reading.holders.find((row) => row.pid === left?.pid)
           : undefined;
       expect(holder).toBeDefined();
       if (!holder) return;
       expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
-      await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
+      await expect.poll(() => alive(left?.pid ?? 0), { timeout: 30_000 }).toBe(false);
     } finally {
-      if (left.started) {
-        let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
-        if (alive(left.pid)) {
-          stopOutcome = terminateWindowsRun(left.pid, left.started);
+      try {
+        probeOwner.close();
+        for (const socket of probeSockets) socket.destroy();
+      } finally {
+        if (left?.started) {
+          let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
+          if (alive(left.pid)) {
+            stopOutcome = terminateWindowsRun(left.pid, left.started);
+          }
+          await expect
+            .poll(() => (alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false))
+            .toBe(false);
+          const stillHolding = alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false;
+          if (stopOutcome !== undefined) {
+            expect(["sent", "gone"]).toContain(stopOutcome);
+          }
+          expect(stillHolding).toBe(false);
         }
-        await expect
-          .poll(() => (alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false))
-          .toBe(false);
-        const stillHolding = alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false;
-        if (stopOutcome !== undefined) {
-          expect(["sent", "gone"]).toContain(stopOutcome);
-        }
-        expect(stillHolding).toBe(false);
       }
     }
   });
@@ -798,10 +813,12 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
             spawnedChildren.map((child) =>
               child.exitCode !== null || child.signalCode !== null
                 ? Promise.resolve()
-                : once(child, "exit").catch(() => undefined),
+                : once(child, "exit"),
             ),
           ),
-          new Promise((resolve) => setTimeout(resolve, 5_000)),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("stall child did not exit during cleanup")), 5_000),
+          ),
         ]);
       } finally {
         if (!creatorClosed) closeHandle(creatorJob);
