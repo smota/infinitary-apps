@@ -288,6 +288,8 @@ export class WorkspaceService {
   private readonly pool: WorktreePool | null;
   /** Serialize refreshes targeting the same main checkout. */
   private readonly refreshQueues = new Map<string, Promise<unknown>>();
+  /** Commit OIDs already verified via Git `^{commit}` so `fetch: false` fast-paths can trust them. */
+  private readonly verifiedCommits = new Set<string>();
   /** One fetch from `origin` at a time per repository (`fetchDefaultBranch`). */
   private readonly fetchQueues = new Map<string, Promise<unknown>>();
 
@@ -802,9 +804,20 @@ export class WorkspaceService {
     { fetch: fetchFirst = true }: { fetch?: boolean } = {},
   ): Promise<DispatchBase> {
     if (!fetchFirst) {
-      const fast = await tryResolveDispatchBaseFast(repo, remoteName);
+      const fast = await tryResolveDispatchBaseFast(repo, remoteName, this.verifiedCommits);
       if (fast) return fast;
     }
+    const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst);
+    if (this.verifiedCommits.size >= 1_000) this.verifiedCommits.clear();
+    this.verifiedCommits.add(result.sha.toLowerCase());
+    return result;
+  }
+
+  private async dispatchBaseFromGit(
+    repo: string,
+    remoteName: string,
+    fetchFirst: boolean,
+  ): Promise<DispatchBase> {
     const remotes = await git(repo, ["remote"]).catch(() => "");
     if (!remotes.split("\n").some((remote) => remote.trim() === remoteName)) {
       const name = await defaultBranchName(repo);

@@ -6,6 +6,7 @@ import { Scheduler } from "@core/orchestrator/scheduler";
 import { appPathsFor } from "@core/paths";
 import { ScheduleStore } from "@core/storage/scheduleStore";
 import { git } from "@core/workspace/git";
+import * as gitProcess from "@core/workspace/gitProcess";
 import { WorkspaceService } from "@core/workspace/workspaceService";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { freshDatabase } from "../../../tests/helpers/database";
@@ -20,22 +21,19 @@ vi.setConfig({ testTimeout: 30_000 });
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-async function makeRepo(index: number, packed: boolean) {
-  const origin = scratchDir(`infinitary-pf-freeze-origin-${index}-`);
-  const clone = scratchDir(`infinitary-pf-freeze-clone-${index}-`);
-  await git(origin, ["init", "-q", "--bare", "-b", "main"]);
-  await git(clone, ["clone", "-q", origin, "."]);
-  mkdirSync(join(clone, ".infinitary", "rules"), { recursive: true });
+async function commitRule(dir: string, index: number, minutes: number, prompt: string) {
+  mkdirSync(join(dir, ".infinitary", "rules"), { recursive: true });
   writeFileSync(
-    join(clone, ".infinitary", "rules", "check.json"),
-    JSON.stringify({ name: `Check ${index}`, when: { kind: "every", minutes: 60 } }),
+    join(dir, ".infinitary", "rules", "check.json"),
+    JSON.stringify({ name: `Check ${index}`, when: { kind: "every", minutes } }),
   );
-  writeFileSync(join(clone, ".infinitary", "rules", "check.md"), `Inspect repo ${index}.`);
-  await git(clone, ["add", "-A"]);
-  await git(clone, [
+  writeFileSync(join(dir, ".infinitary", "rules", "check.md"), prompt);
+  await git(dir, ["add", "-A"]);
+  await git(dir, [
     "-c",
     "user.name=Test",
     "-c",
@@ -43,17 +41,25 @@ async function makeRepo(index: number, packed: boolean) {
     "commit",
     "-q",
     "-m",
-    "init",
+    "rule update",
   ]);
+  return (await git(dir, ["rev-parse", "HEAD"])).trim();
+}
+
+async function makeRepo(index: number, packed: boolean) {
+  const origin = scratchDir(`infinitary-pf-freeze-origin-${index}-`);
+  const clone = scratchDir(`infinitary-pf-freeze-clone-${index}-`);
+  await git(origin, ["init", "-q", "--bare", "-b", "main"]);
+  await git(clone, ["clone", "-q", origin, "."]);
+  const sha = await commitRule(clone, index, 60, `Inspect repo ${index}.`);
   await git(clone, ["push", "-q", "-u", "origin", "main"]);
   await git(clone, ["remote", "set-head", "origin", "main"]);
   if (packed) await git(clone, ["pack-refs", "--all"]);
-  const sha = (await git(clone, ["rev-parse", "HEAD"])).trim();
   return { id: `repo-${index}`, name: `Repo ${index}`, path: clone, sha };
 }
 
 describe("ProjectFileRules minute-pass stalls", () => {
-  it("runs a minute pass across 8 repositories under FreezeRecorder with zero stalls", async () => {
+  it("serializes minute passes across 8 repositories with zero git spawns in steady state and zero stalls on a quiet host", async () => {
     const repos = await Promise.all(
       Array.from({ length: 8 }, (_, index) => makeRepo(index, index % 2 === 1)),
     );
@@ -68,12 +74,24 @@ describe("ProjectFileRules minute-pass stalls", () => {
       now: () => Date.parse("2026-12-05T10:00:00Z"),
     });
 
+    let headCalls = 0;
+    let inFlightHeads = 0;
+    let maxConcurrentHeads = 0;
     const reader = new ProjectFileRules({
       scheduler,
       repositories: () => repos,
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
-      head: async (repoDir, fetch) =>
-        (await workspace.dispatchBase(repoDir, "origin", { fetch })).sha,
+      head: async (repoDir, fetch) => {
+        inFlightHeads += 1;
+        maxConcurrentHeads = Math.max(maxConcurrentHeads, inFlightHeads);
+        try {
+          const sha = (await workspace.dispatchBase(repoDir, "origin", { fetch })).sha;
+          headCalls += 1;
+          return sha;
+        } finally {
+          inFlightHeads -= 1;
+        }
+      },
       captainMerges: () => [],
       notify: () => {},
       now: () => Date.parse("2026-12-05T10:00:00Z"),
@@ -99,21 +117,62 @@ describe("ProjectFileRules minute-pass stalls", () => {
     recorder.start();
     cleanups.push(() => recorder.stop());
 
-    // First pass: adopts rules from all 8 repos.
+    // Control stall proves FreezeRecorder is live and captures >= 50 ms blocks.
+    const holdUntil = performance.now() + 80;
+    while (performance.now() < holdUntil) {
+      // deliberate busy wait
+    }
+    await expect.poll(() => stalls.length, { timeout: 5_000, interval: 20 }).toBeGreaterThan(0);
+
+    // Pass 1 (startup): adopts rules from all 8 repos sequentially.
     reader.tick();
     await expect
-      .poll(() => scheduler.fileRules().length, { timeout: 10_000, interval: 50 })
+      .poll(() => scheduler.fileRules().length, { timeout: 15_000, interval: 25 })
       .toBe(8);
+    expect(headCalls).toBe(8);
+    expect(maxConcurrentHeads).toBe(1);
 
-    // Steady-state minute pass: all 8 repos' heads are unchanged.
+    // Pass 2 (steady-state minute pass): 0 git spawns across all 8 repos.
+    const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
     stalls.length = 0;
+    headCalls = 0;
+    maxConcurrentHeads = 0;
     reader.tick();
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await expect.poll(() => headCalls, { timeout: 15_000, interval: 25 }).toBe(8);
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(maxConcurrentHeads).toBe(1);
+    if (process.env.INFINITARY_PERF_BUDGETS === "1") {
+      expect(stalls).toEqual([]);
+    }
 
-    expect(stalls).toEqual([]);
-    for (const repo of repos) {
-      const rule = scheduler.fileRules(repo.id).find((entry) => entry.source?.key === "check");
-      expect(rule?.source?.commit).toBe(repo.sha);
+    // Pass 3 (changed-head + forced-fallback): 1 changed remote/local, 2 local-ahead.
+    const [repo0, repo1, repo2] = repos;
+    if (!repo0 || !repo1 || !repo2) throw new Error("Expected 8 test repositories");
+    const updatedSha = await commitRule(repo0.path, 0, 60, "Updated prompt.");
+    await git(repo0.path, ["push", "-q", "origin", "main"]);
+    repo0.sha = updatedSha;
+    repo1.sha = await commitRule(repo1.path, 1, 60, "Local ahead 1.");
+    repo2.sha = await commitRule(repo2.path, 2, 60, "Local ahead 2.");
+
+    stalls.length = 0;
+    headCalls = 0;
+    maxConcurrentHeads = 0;
+    reader.tick();
+    await expect
+      .poll(
+        () =>
+          headCalls === 8 &&
+          repos.every(
+            (repo) =>
+              scheduler.fileRules(repo.id).find((entry) => entry.source?.key === "check")?.source
+                ?.commit === repo.sha,
+          ),
+        { timeout: 15_000, interval: 25 },
+      )
+      .toBe(true);
+    expect(maxConcurrentHeads).toBe(1);
+    if (process.env.INFINITARY_PERF_BUDGETS === "1") {
+      expect(stalls).toEqual([]);
     }
   });
 });

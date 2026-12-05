@@ -1,4 +1,4 @@
-import { access, readFile, stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
@@ -7,41 +7,41 @@ const REMOTE_SECTION_PATTERN = /^\s*\[remote\s+"([^"]+)"\]/gim;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const MAX_SYMREF_DEPTH = 5;
+/** Bound packed-refs parsing so large files defer to Git off the fast path. */
+export const MAX_PACKED_REFS_BYTES = 256 * 1024;
 
 /**
  * Resolve `dispatchBase(repo, remoteName, { fetch: false })` from `.git`
  * files using async `fs.promises` without spawning `git`, returning
- * `undefined` whenever `git` is needed (reftable, includes, local != remote,
- * missing/unborn refs, or unreadable repository metadata).
+ * `undefined` whenever `git` is needed (missing/uncertain remote config,
+ * reftable, includes, unverified commit OIDs, local != remote, large
+ * packed-refs, or unreadable refs).
  */
 export async function tryResolveDispatchBaseFast(
   repo: string,
   remoteName: string,
+  verifiedCommits?: ReadonlySet<string>,
 ): Promise<DispatchBase | undefined> {
   const layout = await readGitLayout(repo);
   if (!layout) return undefined;
 
-  const config = await readText(join(layout.commonDir, "config"));
-  if (config === null) return undefined;
+  const config = await readTextStrict(join(layout.commonDir, "config"));
+  if (config === null || config === undefined) return undefined;
   if (INCLUDE_SECTION_PATTERN.test(config) || REFTABLE_CONFIG_PATTERN.test(config)) {
     return undefined;
   }
-  if (await exists(join(layout.commonDir, "reftable"))) return undefined;
+  const reftable = await exists(join(layout.commonDir, "reftable"));
+  if (reftable !== false) return undefined;
 
+  // Only fast-path when `remoteName` is explicitly declared in this repo's
+  // config; missing sections may still be defined via `[remote.name]` or
+  // external Git config, so delegate those to Git.
   const remotes = parseRemoteNames(config);
-  if (!remotes) return undefined;
-  const hasRemote = remotes.has(remoteName);
+  if (!remotes?.has(remoteName)) return undefined;
 
   const refs = createRefReader(layout.gitDir, layout.commonDir);
   const name = await resolveDefaultBranchName(refs);
   if (name === undefined) return undefined;
-
-  if (!hasRemote) {
-    const sha = await refs.resolveCommitRef(`refs/heads/${name}`);
-    if (sha === undefined) return undefined;
-    if (sha) return { sha, ref: name, fetch: "none" };
-    return undefined;
-  }
 
   const [local, remote] = await Promise.all([
     refs.resolveCommitRef(`refs/heads/${name}`),
@@ -52,9 +52,11 @@ export async function tryResolveDispatchBaseFast(
   // When local === remote (or local is absent), localAhead is false without
   // checking pushurl or running `git merge-base --is-ancestor`.
   if (remote !== null && (local === null || local === remote)) {
+    if (verifiedCommits && !verifiedCommits.has(remote)) return undefined;
     return { sha: remote, ref: `${remoteName}/${name}`, fetch: "none" };
   }
   if (remote === null && local !== null) {
+    if (verifiedCommits && !verifiedCommits.has(local)) return undefined;
     return { sha: local, ref: name, fetch: "none" };
   }
   return undefined;
@@ -68,17 +70,20 @@ async function readGitLayout(repo: string): Promise<GitLayout | undefined> {
   if (!info) return undefined;
 
   if (info.isDirectory()) {
-    const common = await readText(join(dotGit, "commondir"));
+    const common = await readTextStrict(join(dotGit, "commondir"));
+    if (common === undefined) return undefined;
     const commonDir = common ? resolve(dotGit, common.trim()) : dotGit;
     return { gitDir: dotGit, commonDir };
   }
   if (!info.isFile()) return undefined;
 
-  const content = await readText(dotGit);
-  const rawDir = content?.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  const content = await readTextStrict(dotGit);
+  if (!content) return undefined;
+  const rawDir = content.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
   if (!rawDir) return undefined;
   const gitDir = resolve(repo, rawDir);
-  const common = await readText(join(gitDir, "commondir"));
+  const common = await readTextStrict(join(gitDir, "commondir"));
+  if (common === undefined) return undefined;
   const commonDir = common ? resolve(gitDir, common.trim()) : gitDir;
   return { gitDir, commonDir };
 }
@@ -95,7 +100,9 @@ function parseRemoteNames(config: string): Set<string> | undefined {
 }
 
 type RefReader = {
-  resolveSymbolicRef(refPath: string): Promise<string | null>;
+  /** Returns target ref path, `null` if non-symbolic/missing, or `undefined` if unreadable/cyclic. */
+  resolveSymbolicRef(refPath: string): Promise<string | null | undefined>;
+  /** Returns OID, `null` if absent, or `undefined` if unreadable/invalid/bounded out. */
   resolveCommitRef(refPath: string): Promise<string | null | undefined>;
 };
 
@@ -107,16 +114,27 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
     return packedPromise;
   };
 
-  const readLoose = (refPath: string): Promise<string | null> => {
+  const readLoose = (refPath: string): Promise<string | null | undefined> => {
     const base = refPath === "HEAD" ? gitDir : commonDir;
-    return readText(join(base, ...refPath.split("/")));
+    return readTextStrict(join(base, ...refPath.split("/")));
   };
 
-  const resolveSymbolicRef = async (refPath: string): Promise<string | null> => {
+  const resolveSymbolicRef = async (
+    refPath: string,
+    depth = 0,
+  ): Promise<string | null | undefined> => {
+    if (depth > MAX_SYMREF_DEPTH) return undefined;
     const content = await readLoose(refPath);
-    if (!content) return null;
+    if (content === undefined) return undefined;
+    if (content === null) return null;
     const trimmed = content.trim();
-    return trimmed.startsWith("ref:") ? trimmed.slice(4).trim() : null;
+    if (!trimmed.startsWith("ref:")) return null;
+    const target = trimmed.slice(4).trim();
+    if (!target) return undefined;
+    // Follow chained symbolic refs as `git symbolic-ref` does.
+    const next = await resolveSymbolicRef(target, depth + 1);
+    if (next === undefined) return undefined;
+    return next ?? target;
   };
 
   const resolveCommitRef = async (
@@ -125,10 +143,13 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
   ): Promise<string | null | undefined> => {
     if (depth > MAX_SYMREF_DEPTH) return undefined;
     const content = await readLoose(refPath);
+    // An unreadable loose ref must defer to Git rather than falling back to packed-refs.
+    if (content === undefined) return undefined;
     if (content !== null) {
       const trimmed = content.trim();
       if (trimmed.startsWith("ref:")) {
-        return resolveCommitRef(trimmed.slice(4).trim(), depth + 1);
+        const target = trimmed.slice(4).trim();
+        return target ? resolveCommitRef(target, depth + 1) : undefined;
       }
       return SHA_PATTERN.test(trimmed) ? trimmed.toLowerCase() : undefined;
     }
@@ -141,8 +162,11 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
 }
 
 async function loadPackedRefs(commonDir: string): Promise<Map<string, string> | null> {
+  const path = join(commonDir, "packed-refs");
   try {
-    const content = await readFile(join(commonDir, "packed-refs"), "utf8");
+    const info = await stat(path);
+    if (info.size > MAX_PACKED_REFS_BYTES) return null;
+    const content = await readFile(path, "utf8");
     const refs = new Map<string, string>();
     for (const line of content.split(/\r?\n/)) {
       if (!line || line.startsWith("#") || line.startsWith("^")) continue;
@@ -155,12 +179,13 @@ async function loadPackedRefs(commonDir: string): Promise<Map<string, string> | 
     return refs;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" ? new Map() : null;
+    return code === "ENOENT" || code === "ENOTDIR" ? new Map() : null;
   }
 }
 
 async function resolveDefaultBranchName(refs: RefReader): Promise<string | undefined> {
   const originHead = await refs.resolveSymbolicRef("refs/remotes/origin/HEAD");
+  if (originHead === undefined) return undefined;
   if (originHead?.startsWith("refs/remotes/origin/")) {
     return originHead.slice("refs/remotes/origin/".length);
   }
@@ -173,25 +198,34 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
     if (remoteSha || localSha) return name;
   }
   const headTarget = await refs.resolveSymbolicRef("HEAD");
+  if (headTarget === undefined) return undefined;
   if (headTarget?.startsWith("refs/heads/")) {
     return headTarget.slice("refs/heads/".length);
   }
   return "main";
 }
 
-async function readText(path: string): Promise<string | null> {
+/**
+ * Returns file text, `null` when absent (`ENOENT`/`ENOTDIR`), or `undefined`
+ * when unreadable so callers defer to Git instead of treating an unreadable
+ * file as missing.
+ */
+async function readTextStrict(path: string): Promise<string | null | undefined> {
   try {
     return await readFile(path, "utf8");
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
   }
 }
 
-async function exists(path: string): Promise<boolean> {
+/** Returns whether `path` exists, or `undefined` if probing failed with a non-ENOENT error. */
+async function exists(path: string): Promise<boolean | undefined> {
   try {
-    await access(path);
+    await stat(path);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? false : undefined;
   }
 }

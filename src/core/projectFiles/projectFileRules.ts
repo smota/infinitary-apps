@@ -105,7 +105,8 @@ export class ProjectFileRules {
   private readonly landed = new Map<string, readonly string[]>();
   private unregister: (() => void) | undefined;
   private staggerTimer: ReturnType<typeof setTimeout> | undefined;
-  private staggerPending = new Set<string>();
+  private readonly staggerPending = new Set<string>();
+  private staggerDraining = false;
   private staggerGeneration = 0;
 
   constructor(private readonly options: ProjectFileRulesOptions) {}
@@ -127,6 +128,9 @@ export class ProjectFileRules {
    * One look: a repository that left the app retires its rules, and each
    * repository still here is read again in the background, which reads
    * nothing new while its default branch stayed and no change waits.
+   * Pending repositories are serialized and paced so fallback or changed-head
+   * Git commands do not overlap on the main thread, and any unstarted tail
+   * carries forward across ticks.
    */
   tick(): void {
     const here = new Set(this.options.repositories().map((repo) => repo.id));
@@ -135,26 +139,43 @@ export class ProjectFileRules {
       if (repoId && !here.has(repoId)) this.options.scheduler.retireFileRule(record.id);
     }
     for (const repoId of this.readings.keys()) if (!here.has(repoId)) this.readings.delete(repoId);
-    this.cancelStagger();
-    if (here.size === 0) return;
+    for (const repoId of [...this.staggerPending]) {
+      if (!here.has(repoId)) this.staggerPending.delete(repoId);
+    }
     for (const repoId of here) this.staggerPending.add(repoId);
-    const generation = this.staggerGeneration;
-    const delayMs = here.size <= 1 ? 0 : Math.min(100, Math.floor(45_000 / here.size));
-    const step = (): void => {
-      if (generation !== this.staggerGeneration) return;
-      const next = this.staggerPending.values().next();
-      if (next.done) return;
-      this.staggerPending.delete(next.value);
-      void this.read(next.value, { fetch: false });
-      if (this.staggerPending.size > 0) {
-        this.staggerTimer = setTimeout(step, delayMs);
+    if (!this.staggerDraining && this.staggerPending.size > 0) {
+      void this.drainStagger(this.staggerGeneration);
+    }
+  }
+
+  private async drainStagger(generation: number): Promise<void> {
+    this.staggerDraining = true;
+    try {
+      while (generation === this.staggerGeneration) {
+        const next = this.staggerPending.values().next();
+        if (next.done) break;
+        this.staggerPending.delete(next.value);
+        await this.read(next.value, { fetch: false });
+        if (generation !== this.staggerGeneration || this.staggerPending.size === 0) break;
+        const delayMs = Math.min(
+          50,
+          Math.floor(30_000 / Math.max(1, this.staggerPending.size + 1)),
+        );
+        await new Promise<void>((resolve) => {
+          this.staggerTimer = setTimeout(() => {
+            this.staggerTimer = undefined;
+            resolve();
+          }, delayMs);
+        });
       }
-    };
-    step();
+    } finally {
+      if (generation === this.staggerGeneration) this.staggerDraining = false;
+    }
   }
 
   private cancelStagger(): void {
     this.staggerGeneration += 1;
+    this.staggerDraining = false;
     this.staggerPending.clear();
     if (this.staggerTimer !== undefined) {
       clearTimeout(this.staggerTimer);
