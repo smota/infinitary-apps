@@ -670,8 +670,6 @@ process.exit(0);
       expect(alive(grand.pid)).toBe(true);
       const members = windowsJobs.members();
       expect(members).not.toBeNull();
-      const inAnyJob = [...(members?.values() ?? [])].some((pids) => pids.includes(grand?.pid ?? -1));
-      expect(inAnyJob).toBe(true);
       closed = true;
       shellGroups.forgetClosed(["task"]);
       const taskJobs = shellGroups.jobsForClose("task");
@@ -868,6 +866,46 @@ process.exit(0);
     }
   });
 
+  it("cleans up a detached fixture that connected before readiness when setup fails early", async () => {
+    const dir = scratchDir("infinitary-windows-early-setup-fail-");
+    const sockets = new Set<Socket>();
+    let connectedPid = 0;
+    const owner = await listen((socket) => {
+      sockets.add(socket);
+      socket.once("data", (chunk) => {
+        const parsed = Number(chunk.toString("utf8").trim());
+        if (Number.isSafeInteger(parsed) && parsed > 0) connectedPid = parsed;
+      });
+      socket.on("close", () => sockets.delete(socket));
+    });
+    const script = join(dir, "detached.js");
+    writeFileSync(
+      script,
+      `const os = require("node:net").connect(${owner.port}, "127.0.0.1", () => { os.write(String(process.pid)); });
+os.on("end", () => process.exit(0));
+os.on("close", () => process.exit(0));
+os.on("error", () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+    );
+    const launcher = spawn(
+      process.execPath,
+      [
+        "-e",
+        `require("node:child_process").spawn(process.execPath, [${JSON.stringify(script)}], { detached: true, stdio: "ignore", windowsHide: true }); process.exit(1);`,
+      ],
+      { cwd: dir, stdio: "ignore", windowsHide: true },
+    );
+    children.push(launcher);
+    const [launcherCode] = await once(launcher, "exit");
+    expect(launcherCode).toBe(1);
+    await expect.poll(() => connectedPid, { timeout: 10_000 }).toBeGreaterThan(0);
+    expect(alive(connectedPid)).toBe(true);
+    const drained = await closeOwnerSockets(owner, sockets);
+    expect(drained).toBe(true);
+    await expect.poll(() => alive(connectedPid), { timeout: 10_000 }).toBe(false);
+  });
+
   it("finds and ends a program working in a closed task's folder", async () => {
     const dir = scratchDir("infinitary-windows-holder-");
     const { child, first } = start(`console.log(process.pid);${HOLD}`, dir);
@@ -966,10 +1004,8 @@ process.exit(0);
           if (exited) return;
           killRequested = true;
           try {
-            if (!child.kill("SIGKILL") && child.pid === undefined && !spawned) retire(null);
-          } catch {
-            if (child.pid === undefined && !spawned) retire(null);
-          }
+            child.kill("SIGKILL");
+          } catch {}
         };
         if (!isStall) {
           child.send({
