@@ -165,6 +165,44 @@ function isBirthStopped(pid: number, birth: string): boolean {
   return !alive(pid);
 }
 
+/** Waits up to `timeoutMs` for `proc` to exit cleanly or reject if it hangs or fails to spawn. */
+function awaitExitBounded(
+  proc: ChildProcess,
+  label: string,
+  timeoutMs = 15_000,
+): Promise<number | null> {
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve(proc.exitCode);
+  }
+  return new Promise<number | null>((resolve, reject) => {
+    let settled = false;
+    let spawned = typeof proc.pid === "number" && proc.pid > 0;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`${label} exit timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+    proc.once("spawn", () => {
+      spawned = true;
+    });
+    proc.once("error", (err) => {
+      if (!settled && !spawned) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+    proc.once("exit", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(code);
+      }
+    });
+  });
+}
+
 /** Captures a child's buffered `spawn:`/`error:` stdout receipt through stream closure. */
 function captureSpawnReceipt(proc: ChildProcess): {
   receipt: () => { pid: number; started: string; error: string };
@@ -313,10 +351,18 @@ const preChild = spawn(process.execPath, ["-e", ${JSON.stringify(birthOfPidJs)} 
 let preChildError;
 let preChildSpawned = false;
 let preChildExited = false;
+let preChildStdoutDone = false;
 const waitPreChildExit = () => new Promise((res) => {
   if (preChildExited || preChild.exitCode !== null || preChild.signalCode !== null) return res(true);
   const t = setTimeout(() => res(false), 2000);
   preChild.once("exit", () => { preChildExited = true; clearTimeout(t); res(true); });
+});
+const waitPreChildStdout = () => new Promise((res) => {
+  if (preChildStdoutDone || !preChild.stdout || preChild.stdout.destroyed) return res(true);
+  const t = setTimeout(() => res(false), 2000);
+  const finish = () => { preChildStdoutDone = true; clearTimeout(t); res(true); };
+  preChild.stdout.once("end", finish);
+  preChild.stdout.once("close", finish);
 });
 preChild.once("spawn", () => { preChildSpawned = true; });
 preChild.once("exit", () => { preChildExited = true; });
@@ -371,6 +417,8 @@ try {
 } finally {
   let stopRefused = false;
   try {
+    try { preChild.kill(); } catch {}
+    await Promise.all([waitPreChildExit(), waitPreChildStdout()]);
     if (preGrand > 0) {
       if (!preGrandStarted) throw new Error("standInApp preGrand missing birth stamp");
       const birthStopped = (p, b) => {
@@ -392,8 +440,6 @@ try {
       }
     }
   } finally {
-    try { preChild.kill(); } catch {}
-    await waitPreChildExit();
     for (const socket of ownerSockets) socket.destroy();
     ownerServer.close();
   }
@@ -554,6 +600,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     let leaderSpawned = false;
     let leaderError: Error | undefined;
     let leaderExited = false;
+    let leaderStdoutDone = false;
     child.once("spawn", () => {
       leaderSpawned = true;
     });
@@ -563,6 +610,21 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     child.on("error", (err) => {
       leaderError = err;
     });
+    const waitLeaderStdout = (timeoutMs = 2_000) =>
+      new Promise<boolean>((resolve) => {
+        if (leaderStdoutDone || !child.stdout || child.stdout.destroyed) {
+          resolve(true);
+          return;
+        }
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        const finish = () => {
+          leaderStdoutDone = true;
+          clearTimeout(timer);
+          resolve(true);
+        };
+        child.stdout.once("end", finish);
+        child.stdout.once("close", finish);
+      });
     const waitLeaderExit = (timeoutMs = 2_000) =>
       new Promise<boolean>((resolve) => {
         if (leaderExited || child.exitCode !== null || child.signalCode !== null) {
@@ -655,6 +717,13 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
         }
       } finally {
         try {
+          if (!(!leaderSpawned && leaderError) && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill();
+            } catch {}
+          }
+          leaderTimedOut = !(await waitLeaderExit());
+          await waitLeaderStdout();
           ownerDrained = await closeOwnerSockets(server, sockets);
           if (!grandchildBirth) {
             await awaitDetachedStop({
@@ -1144,7 +1213,12 @@ setInterval(() => {}, 1000);
         killSpy.mockClear();
         process.env.SystemRoot = join(dir, "no-win");
         capJobs.killForOwner("task-cap-cancel");
-        const capOutcome = await capRun;
+        const capOutcome = await Promise.race([
+          capRun,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("capRun timed out before settlement")), 5_000),
+          ),
+        ]);
         const elapsedMs = Date.now() - startedCapAt;
         // Inherited writer and launcher must still be holding the pipe open at settlement.
         expect(capSockets.size).toBeGreaterThanOrEqual(2);
@@ -1402,7 +1476,7 @@ setInterval(() => {}, 1000);
     });
     let left: { pid: number; started: string; visible: boolean } | undefined;
     try {
-      const [code] = await once(child, "exit");
+      const code = await awaitExitBounded(child, "outliving app", 30_000);
       await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
       left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
         pid: number;
@@ -1516,25 +1590,31 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
     const connectedCapture = captureSpawnReceipt(launcher);
     let drained = false;
     try {
-      const [launcherCode] = await once(launcher, "exit");
+      const launcherCode = await awaitExitBounded(
+        launcher,
+        "early-setup connected launcher",
+        10_000,
+      );
       await connectedCapture.done;
       expect(launcherCode).toBe(1);
       await expect.poll(() => connectedPid, { timeout: 10_000 }).toBeGreaterThan(0);
       const { pid: spawnedPid, started: spawnedBirth } = connectedCapture.receipt();
+      expect(spawnedPid).toBeGreaterThan(0);
+      expect(connectedPid).toBe(spawnedPid);
       expect(spawnedBirth).toMatch(/^win:\d+$/);
-      expect(windowsRunHolds(connectedPid, spawnedBirth)).toBe(true);
+      expect(windowsRunHolds(spawnedPid, spawnedBirth)).toBe(true);
       drained = await closeOwnerSockets(owner, sockets);
       expect(drained).toBe(true);
       // Verify exact child exits from owner shutdown alone before any fallback kill in finally.
       await expect
-        .poll(() => isBirthStopped(connectedPid || spawnedPid, spawnedBirth), { timeout: 5_000 })
+        .poll(() => isBirthStopped(spawnedPid, spawnedBirth), { timeout: 5_000 })
         .toBe(true);
     } finally {
       await closeOwnerSockets(owner, sockets);
       const { pid: spawnedPid, started: spawnedBirth, error: launchError } =
         connectedCapture.receipt();
       await awaitDetachedStop({
-        pid: connectedPid || spawnedPid,
+        pid: spawnedPid || connectedPid,
         started: spawnedBirth,
         error: launchError,
         label: "early-setup connected",
@@ -1582,12 +1662,17 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
     const preCapture = captureSpawnReceipt(preLauncher);
     let preDrained = false;
     try {
-      const [preCode] = await once(preLauncher, "exit");
+      const preCode = await awaitExitBounded(
+        preLauncher,
+        "early-setup pre-connection launcher",
+        10_000,
+      );
       await preCapture.done;
       expect(preCode).toBe(1);
       const { pid: preSpawnedPid, started: preSpawnedBirth } = preCapture.receipt();
       expect(preSpawnedPid).toBeGreaterThan(0);
       expect(preSpawnedBirth).toMatch(/^win:\d+$/);
+      expect(windowsRunHolds(preSpawnedPid, preSpawnedBirth)).toBe(true);
       expect(preSockets.size).toBe(0);
       expect(preConnectedPid).toBe(0);
       preDrained = await closeOwnerSockets(preOwner, preSockets);
@@ -1595,7 +1680,7 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
       writeFileSync(connectGate, "go");
       // Verify exact child exits from owner shutdown alone before any fallback kill in finally.
       await expect
-        .poll(() => isBirthStopped(preConnectedPid || preSpawnedPid, preSpawnedBirth), {
+        .poll(() => isBirthStopped(preSpawnedPid, preSpawnedBirth), {
           timeout: 5_000,
         })
         .toBe(true);
@@ -1605,7 +1690,7 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
       const { pid: preSpawnedPid, started: preSpawnedBirth, error: preLaunchError } =
         preCapture.receipt();
       await awaitDetachedStop({
-        pid: preConnectedPid || preSpawnedPid,
+        pid: preSpawnedPid,
         started: preSpawnedBirth,
         error: preLaunchError,
         label: "early-setup pre-connection",
