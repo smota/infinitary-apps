@@ -19,6 +19,7 @@ import type { AppPaths } from "../paths";
 import { projectFolderChanges } from "../projectFiles/readFolder";
 import { atUtilityQos } from "../utilityQos";
 import {
+  readRepoObjectStoreKey,
   readRepoObjectStoreSnapshot,
   tryResolveDispatchBaseFast,
   type VerifiedObjectStore,
@@ -816,10 +817,11 @@ export class WorkspaceService {
       const fast = await tryResolveDispatchBaseFast(repo, remoteName, verified, signal);
       if (fast) return fast;
     }
+    const beforeKey = await readRepoObjectStoreKey(repo, signal);
     const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst, signal);
     const oid = result.sha.toLowerCase();
-    const snapshot = await readRepoObjectStoreSnapshot(repo, oid);
-    if (snapshot) {
+    const snapshot = beforeKey ? await readRepoObjectStoreSnapshot(repo, oid, signal) : undefined;
+    if (snapshot && snapshot.objectsKey === beforeKey && !signal?.aborted) {
       if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
       let known = this.verifiedCommits.get(repo);
       if (!known || known.objectsKey !== snapshot.objectsKey) {

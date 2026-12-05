@@ -3,7 +3,9 @@ import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
 const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const REMOTE_SECTION_PATTERN = /^\s*\[remote\s+"([^"]+)"\]/gim;
+const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
+const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
+const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -38,7 +40,7 @@ export async function tryResolveDispatchBaseFast(
   signal?: AbortSignal,
 ): Promise<DispatchBase | undefined> {
   if (signal?.aborted) throw signal.reason;
-  const layout = await readGitLayout(repo);
+  const layout = await readGitLayout(repo, signal);
   if (!layout || signal?.aborted) return undefined;
 
   if (verifiedStore) {
@@ -46,7 +48,7 @@ export async function tryResolveDispatchBaseFast(
     if (!objectsKey || objectsKey !== verifiedStore.objectsKey || signal?.aborted) return undefined;
   }
 
-  const config = await readTextStrict(join(layout.commonDir, "config"));
+  const config = await readTextStrict(join(layout.commonDir, "config"), signal);
   if (config === null || config === undefined || signal?.aborted) return undefined;
   if (INCLUDE_SECTION_PATTERN.test(config) || REFTABLE_CONFIG_PATTERN.test(config)) {
     return undefined;
@@ -54,13 +56,12 @@ export async function tryResolveDispatchBaseFast(
   const reftable = await exists(join(layout.commonDir, "reftable"));
   if (reftable !== false || signal?.aborted) return undefined;
 
-  // Only fast-path when `remoteName` is explicitly declared in this repo's
-  // config; missing sections may still be defined via `[remote.name]` or
-  // external Git config, so delegate those to Git.
+  // Only fast-path when `remoteName` is explicitly declared with a URL in this
+  // repo's config; empty sections or external config delegate to Git.
   const remotes = parseRemoteNames(config);
   if (!remotes?.has(remoteName)) return undefined;
 
-  const refs = createRefReader(layout.gitDir, layout.commonDir);
+  const refs = createRefReader(layout.gitDir, layout.commonDir, signal);
   const name = await resolveDefaultBranchName(refs);
   if (name === undefined || signal?.aborted) return undefined;
 
@@ -91,6 +92,16 @@ export async function tryResolveDispatchBaseFast(
   return undefined;
 }
 
+/** Read the object-store fingerprint for `repo` without requiring an OID. */
+export async function readRepoObjectStoreKey(
+  repo: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (signal?.aborted) return undefined;
+  const layout = await readGitLayout(repo, signal);
+  return layout && !signal?.aborted ? readObjectStoreKey(layout.commonDir) : undefined;
+}
+
 /**
  * Snapshot `commonDir/objects`, `objects/pack`, and whether `oid` exists as a
  * loose object so deleting a loose commit or modifying/repacking packfiles
@@ -99,11 +110,13 @@ export async function tryResolveDispatchBaseFast(
 export async function readRepoObjectStoreSnapshot(
   repo: string,
   oid: string,
+  signal?: AbortSignal,
 ): Promise<VerifiedObjectEntry | undefined> {
-  const layout = await readGitLayout(repo);
-  if (!layout) return undefined;
+  if (signal?.aborted) return undefined;
+  const layout = await readGitLayout(repo, signal);
+  if (!layout || signal?.aborted) return undefined;
   const objectsKey = await readObjectStoreKey(layout.commonDir);
-  if (!objectsKey) return undefined;
+  if (!objectsKey || signal?.aborted) return undefined;
   const looseExists = await hasLooseObject(layout.commonDir, oid);
   if (looseExists === undefined) return undefined;
   return { objectsKey, looseExists };
@@ -131,25 +144,25 @@ async function readObjectStoreKey(commonDir: string): Promise<string | undefined
 
 type GitLayout = { gitDir: string; commonDir: string };
 
-async function readGitLayout(repo: string): Promise<GitLayout | undefined> {
+async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLayout | undefined> {
   const dotGit = join(repo, ".git");
   const info = await stat(dotGit).catch(() => null);
-  if (!info) return undefined;
+  if (!info || signal?.aborted) return undefined;
 
   if (info.isDirectory()) {
-    const common = await readTextStrict(join(dotGit, "commondir"));
+    const common = await readTextStrict(join(dotGit, "commondir"), signal);
     if (common === undefined) return undefined;
     const commonDir = common ? resolve(dotGit, common.trim()) : dotGit;
     return { gitDir: dotGit, commonDir };
   }
   if (!info.isFile()) return undefined;
 
-  const content = await readTextStrict(dotGit);
-  if (!content) return undefined;
+  const content = await readTextStrict(dotGit, signal);
+  if (!content || signal?.aborted) return undefined;
   const rawDir = content.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
   if (!rawDir) return undefined;
   const gitDir = resolve(repo, rawDir);
-  const common = await readTextStrict(join(gitDir, "commondir"));
+  const common = await readTextStrict(join(gitDir, "commondir"), signal);
   if (common === undefined) return undefined;
   const commonDir = common ? resolve(gitDir, common.trim()) : gitDir;
   return { gitDir, commonDir };
@@ -157,11 +170,24 @@ async function readGitLayout(repo: string): Promise<GitLayout | undefined> {
 
 function parseRemoteNames(config: string): Set<string> | undefined {
   const names = new Set<string>();
-  REMOTE_SECTION_PATTERN.lastIndex = 0;
-  for (const match of config.matchAll(REMOTE_SECTION_PATTERN)) {
-    const name = match[1];
-    if (!name || name.includes("\\")) return undefined;
-    names.add(name);
+  let currentRemote: string | undefined;
+  for (const line of config.split(/\r?\n/)) {
+    const header = line.match(SECTION_HEADER_PATTERN);
+    if (header) {
+      const inner = header[1]?.trim() ?? "";
+      const remoteMatch = inner.match(REMOTE_SECTION_HEADER_PATTERN);
+      if (remoteMatch) {
+        const name = remoteMatch[1];
+        if (!name || name.includes("\\")) return undefined;
+        currentRemote = name;
+      } else {
+        currentRemote = undefined;
+      }
+      continue;
+    }
+    if (currentRemote && REMOTE_URL_PATTERN.test(line)) {
+      names.add(currentRemote);
+    }
   }
   return names;
 }
@@ -188,17 +214,17 @@ type RefReader = {
   resolveCommitRef(refPath: string): Promise<string | null | undefined>;
 };
 
-function createRefReader(gitDir: string, commonDir: string): RefReader {
+function createRefReader(gitDir: string, commonDir: string, signal?: AbortSignal): RefReader {
   let packedPromise: Promise<Map<string, string> | null> | undefined;
 
   const getPackedRefs = (): Promise<Map<string, string> | null> => {
-    packedPromise ??= loadPackedRefs(commonDir);
+    packedPromise ??= loadPackedRefs(commonDir, signal);
     return packedPromise;
   };
 
   const readLoose = (refPath: string): Promise<string | null | undefined> => {
     const base = refPath === "HEAD" ? gitDir : commonDir;
-    return readTextStrict(join(base, ...refPath.split("/")));
+    return readTextStrict(join(base, ...refPath.split("/")), signal);
   };
 
   const resolveSymbolicRef = async (
@@ -247,7 +273,11 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
  * Read at most `MAX_PACKED_REFS_BYTES` directly from the open file handle so
  * concurrent Git maintenance replacing `packed-refs` cannot bypass a size cap.
  */
-async function loadPackedRefs(commonDir: string): Promise<Map<string, string> | null> {
+async function loadPackedRefs(
+  commonDir: string,
+  signal?: AbortSignal,
+): Promise<Map<string, string> | null> {
+  if (signal?.aborted) return null;
   const path = join(commonDir, "packed-refs");
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -255,6 +285,7 @@ async function loadPackedRefs(commonDir: string): Promise<Map<string, string> | 
     const buffer = Buffer.allocUnsafe(MAX_PACKED_REFS_BYTES + 1);
     let offset = 0;
     while (offset < buffer.length) {
+      if (signal?.aborted) return null;
       const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
       if (bytesRead === 0) break;
       offset += bytesRead;
@@ -328,9 +359,13 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
  * when unreadable so callers defer to Git instead of treating an unreadable
  * file as missing.
  */
-async function readTextStrict(path: string): Promise<string | null | undefined> {
+async function readTextStrict(
+  path: string,
+  signal?: AbortSignal,
+): Promise<string | null | undefined> {
+  if (signal?.aborted) return undefined;
   try {
-    return await readFile(path, "utf8");
+    return await readFile(path, { encoding: "utf8", signal });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;

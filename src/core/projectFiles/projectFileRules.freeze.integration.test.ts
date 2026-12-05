@@ -171,6 +171,22 @@ describe("ProjectFileRules minute-pass stalls", () => {
           line.frames.some((frame) => frame.name === "edgeInjectedStall"),
         ),
       ).toBe(true);
+
+      // End-of-pass edge stall: wait past opening barrier, inject stall right before close.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      function endEdgeInjectedStall() {
+        const holdUntil = performance.now() + 80;
+        while (performance.now() < holdUntil) {
+          // deliberate end-of-pass stall
+        }
+      }
+      endEdgeInjectedStall();
+      const probeEndClose = await waitForWatchdogBarrier();
+      expect(
+        stallsInWindow(probeClose.endAt, probeEndClose.startAt).some((line) =>
+          line.frames.some((frame) => frame.name === "endEdgeInjectedStall"),
+        ),
+      ).toBe(true);
     }
 
     // Pass 1 (startup): adopts rules from all 8 repos sequentially.
@@ -241,35 +257,41 @@ describe("ProjectFileRules minute-pass stalls", () => {
       now: () => Date.parse("2026-12-05T10:00:00Z"),
     });
 
-    // Hold `stalled` at the Git process boundary and delay its post-abort cleanup
+    // Hold `stalled` at `ls-tree` once `enableStall` is set and delay its post-abort cleanup
     // by 60 ms so advancing prematurely would fail `stalledSettledBeforeHealthy`.
     const realRunGit = gitProcess.runGitProcess;
+    let enableStall = false;
     let stalledActive = false;
     let stalledAborted = false;
     let stalledSettledBeforeHealthy = false;
     let stalledSpawnsAfterAbort = 0;
+    let stalledLsTreeAttempts = 0;
+    let stalledCommitAfterHealthy = "";
     vi.spyOn(gitProcess, "runGitProcess").mockImplementation((file, args, options) => {
       const targetIndex = args.indexOf("-C");
       const targetDir = targetIndex >= 0 ? args[targetIndex + 1] : undefined;
-      if (targetDir === stalled.path) {
-        if (options.signal?.aborted) {
-          stalledSpawnsAfterAbort += 1;
-          return Promise.reject(new Error("aborted"));
+      if (enableStall && targetDir === stalled.path && args.includes("ls-tree")) {
+        stalledLsTreeAttempts += 1;
+        if (stalledLsTreeAttempts === 1) {
+          if (options.signal?.aborted) {
+            stalledSpawnsAfterAbort += 1;
+            return Promise.reject(new Error("aborted"));
+          }
+          stalledActive = true;
+          return new Promise((_resolve, reject) => {
+            options.signal?.addEventListener(
+              "abort",
+              () => {
+                stalledAborted = true;
+                setTimeout(() => {
+                  stalledActive = false;
+                  reject(new Error("aborted after cleanup"));
+                }, 60);
+              },
+              { once: true },
+            );
+          });
         }
-        stalledActive = true;
-        return new Promise((_resolve, reject) => {
-          options.signal?.addEventListener(
-            "abort",
-            () => {
-              stalledAborted = true;
-              setTimeout(() => {
-                stalledActive = false;
-                reject(new Error("aborted after cleanup"));
-              }, 60);
-            },
-            { once: true },
-          );
-        });
       }
       return realRunGit(file, args, options);
     });
@@ -280,7 +302,10 @@ describe("ProjectFileRules minute-pass stalls", () => {
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 1_500,
       head: async (repoDir, fetch, signal) => {
-        if (repoDir === healthy.path) stalledSettledBeforeHealthy = !stalledActive;
+        if (repoDir === healthy.path) {
+          stalledSettledBeforeHealthy = !stalledActive;
+          stalledCommitAfterHealthy = scheduler.fileRules(stalled.id)[0]?.source?.commit ?? "";
+        }
         return (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
       },
       captainMerges: () => [],
@@ -290,6 +315,16 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
     cleanups.push(() => reader.stop());
 
+    // Adopt initial commit on `stalled` before testing timeout on commit update.
+    const initialStalledSha = stalled.sha;
+    await reader.read(stalled.id, { fetch: false });
+
+    // Trigger a commit change so `readOnce` enters `ls-tree` on `stalled` during `tick()`.
+    const secondStalledSha = await commitRule(stalled.path, 10, 60, "Second stalled prompt.");
+    await git(stalled.path, ["push", "-q", "origin", "main"]);
+    stalled.sha = secondStalledSha;
+    enableStall = true;
+
     reader.tick();
     await expect
       .poll(() => scheduler.fileRules(healthy.id).length, { timeout: 10_000, interval: 25 })
@@ -297,7 +332,15 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(stalledAborted).toBe(true);
     expect(stalledSettledBeforeHealthy).toBe(true);
     expect(stalledSpawnsAfterAbort).toBe(0);
-    expect(scheduler.fileRules(stalled.id)).toEqual([]);
+    // While `healthy` ran, `stalled` kept its pre-timeout commit without partial writes.
+    expect(stalledCommitAfterHealthy).toBe(initialStalledSha);
+    // End-of-sweep slow retry completes `stalled` after `healthy`.
+    await expect
+      .poll(() => scheduler.fileRules(stalled.id)[0]?.source?.commit, {
+        timeout: 10_000,
+        interval: 25,
+      })
+      .toBe(secondStalledSha);
     expect(scheduler.fileRules(healthy.id)[0]?.source?.commit).toBe(healthy.sha);
   });
 });

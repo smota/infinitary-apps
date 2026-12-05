@@ -245,6 +245,27 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
+    // Empty [remote "origin"] section (no url =) is not a Git remote, so defer to Git.
+    const { clone: emptyRemote, sha: emptyRemoteSha } = await initRemoteAndClone("main");
+    writeFileSync(
+      join(emptyRemote, ".git", "config"),
+      '[core]\n\tbare = false\n[remote "origin"]\n',
+    );
+    await workspace.dispatchBase(emptyRemote, "origin", { fetch: false });
+    const emptySnap = await readRepoObjectStoreSnapshot(emptyRemote, emptyRemoteSha);
+    if (!emptySnap) throw new Error("Expected object store snapshot");
+    expect(
+      await tryResolveDispatchBaseFast(emptyRemote, "origin", {
+        objectsKey: emptySnap.objectsKey,
+        oids: new Map([[emptyRemoteSha, emptySnap.looseExists]]),
+      }),
+    ).toBeUndefined();
+    expect(await workspace.dispatchBase(emptyRemote, "origin", { fetch: false })).toEqual({
+      sha: emptyRemoteSha,
+      ref: "main",
+      fetch: "none",
+    });
+
     // [include] config
     const { clone: withInclude, sha: includeSha } = await initRemoteAndClone("main");
     appendFileSync(join(withInclude, ".git", "config"), "\n[include]\n\tpath = extra.cfg\n");
@@ -269,7 +290,7 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     });
 
     // Invalid symbolic ref targets (dot-prefixed, trailing dot, intermediate .lock)
-    // point to real commit files so only the early target validator rejects them.
+    // chain to a valid `refs/remotes/origin/main` so only the early target validator rejects them.
     const { clone: badTarget, sha: badTargetSha } = await initRemoteAndClone("main");
     const badSnap = await readRepoObjectStoreSnapshot(badTarget, badTargetSha);
     if (!badSnap) throw new Error("Expected object store snapshot");
@@ -284,7 +305,7 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     ]) {
       const targetFile = join(badTarget, ".git", ...invalidTarget.split("/"));
       mkdirSync(join(targetFile, ".."), { recursive: true });
-      writeFileSync(targetFile, `${badTargetSha}\n`);
+      writeFileSync(targetFile, "ref: refs/remotes/origin/main\n");
       writeFileSync(
         join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
         `ref: ${invalidTarget}\n`,

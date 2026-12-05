@@ -154,6 +154,10 @@ export class ProjectFileRules {
 
   private async drainStagger(generation: number): Promise<void> {
     this.staggerDraining = true;
+    // Repositories that hit `staggerTimeoutMs` are deferred to the end of this
+    // sweep with a generous single-repo budget so healthy repos advance first
+    // while valid slow checkouts still finish and publish their rules.
+    const slowDeferred = new Set<string>();
     try {
       while (generation === this.staggerGeneration) {
         const next = this.staggerPending.values().next();
@@ -163,15 +167,38 @@ export class ProjectFileRules {
         if (!this.options.repositories().some((repo) => repo.id === repoId)) continue;
         // Skip repositories that already have an active read (e.g. due-rule fetch or Apply).
         if (this.readings.get(repoId)?.running) continue;
-        // Abort and settle timed-out background work before advancing so slow
-        // checkouts cannot resume and overlap with later repositories.
+        const isSlowRetry = slowDeferred.has(repoId);
         const controller = new AbortController();
-        const timeoutMs = this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS;
-        const stepTimeout = setTimeout(() => controller.abort(), timeoutMs);
+        const timeoutMs = isSlowRetry
+          ? (this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS) * 6
+          : (this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS);
+        let timedOut = false;
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const stepTimeout = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
         try {
-          await this.read(repoId, { fetch: false, signal: controller.signal });
+          await Promise.race([
+            this.read(repoId, { fetch: false, signal: controller.signal }),
+            new Promise<void>((resolve) => {
+              controller.signal.addEventListener(
+                "abort",
+                () => {
+                  // Allow in-flight Git teardown to settle before releasing an uncancelled FS wait.
+                  graceTimer = setTimeout(resolve, 500);
+                },
+                { once: true },
+              );
+            }),
+          ]);
         } finally {
           clearTimeout(stepTimeout);
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
+        }
+        if (timedOut && !isSlowRetry && generation === this.staggerGeneration) {
+          slowDeferred.add(repoId);
+          this.staggerPending.add(repoId);
         }
         if (generation !== this.staggerGeneration || this.staggerPending.size === 0) break;
         const delayMs = Math.min(
