@@ -19,8 +19,10 @@ export type ShellGroup = { owner: string; shellEnded: boolean; started?: string 
  * its own, as setsid and tmux do, is not.
  *
  * It is kept apart from `ProcessRoots.addGroup`, whose groups end with the run
- * that declared them and decide whose processor, memory and leftover programs
- * a program counts as: a group kept here until its task closes changes neither.
+ * that declared them and decide whose processor and memory a program counts as:
+ * on POSIX a group kept here changes neither; on Windows, `jobsForClose` and
+ * `releaseClosedJobs` feed `placedLeftovers` and `LeftoverPrograms.sweep` so task
+ * close sweeps birth-verified shell-job programs even outside task folders.
  */
 export class ShellGroups {
   private readonly groups = new Map<number, ShellGroup>();
@@ -192,6 +194,7 @@ export async function claimShellGroup(
     platform?: NodeJS.Platform;
     taskRoots?: ReadonlyMap<number, string>;
     isAuthorized?: () => boolean;
+    onRetained?: (started: string) => void;
     jobs?: {
       leadOwn: (
         pid: number,
@@ -223,7 +226,12 @@ export async function claimShellGroup(
       const liveRoot = byPid.get(rootPid);
       if (!liveRoot || liveRoot.exited || !liveRoot.started) continue;
       if (!options.taskRoots) {
-        const expectedBirth = processRoots.startedOf(rootPid);
+        const expectedBirth =
+          processRoots.startedOf(rootPid) ??
+          processRoots.recoverStarted(rootPid, {
+            started: liveRoot.started,
+            parent: liveRoot.parent,
+          });
         if (!expectedBirth || liveRoot.started !== expectedBirth) continue;
       }
       matchedOwner = true;
@@ -244,12 +252,14 @@ export async function claimShellGroup(
     const stillAuthorized = !options.isAuthorized || options.isAuthorized();
     if (!stillOpen || !stillAuthorized) {
       groups.retainClosed?.(pid, owner, result.started);
+      options.onRetained?.(result.started);
       return false;
     }
     try {
       groups.add(pid, owner, result.started, true);
     } catch {
       groups.retainClosed?.(pid, owner, result.started);
+      options.onRetained?.(result.started);
       return false;
     }
     return true;

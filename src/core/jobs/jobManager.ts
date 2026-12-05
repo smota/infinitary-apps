@@ -323,18 +323,29 @@ export class JobManager {
     return new Promise<BashOutcome>((resolve) => {
       let becameJob = false;
       let exited = false;
+      let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const settle = (outcome: BashOutcome) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
 
       const becomeJob = () => {
         this.limited.delete(shellId);
-        if (disarmed || becameJob || exited) return;
+        if (becameJob || exited) return;
+        if (disarmed) {
+          dropPending();
+          settle({ kind: "done", exitCode: null, output: renderOutput(job.output) });
+          return;
+        }
         promoted = true;
         if (!leading) dropPending();
         becameJob = true;
         this.jobs.set(id, job);
         this.options.onChange?.();
         this.rows?.keep({ id, ownerId: input.ownerId, command: input.command, startedAt });
-        resolve({ kind: "job", jobId: id, tail: renderOutput(job.output) });
+        settle({ kind: "job", jobId: id, tail: renderOutput(job.output) });
       };
 
       child.on("error", (error) => {
@@ -357,15 +368,12 @@ export class JobManager {
         if (!becameJob) {
           const outcome = { kind: "done", exitCode: code, output: renderOutput(job.output) } as const;
           if (!leading) {
-            resolve(outcome);
+            settle(outcome);
             return;
           }
           const remainingMs = Math.max(0, (input.capMs ?? SYNC_CAP_MS) - (endedAt - startedAt));
-          let settled = false;
           const finish = () => {
-            if (settled) return;
-            settled = true;
-            resolve(outcome);
+            settle(outcome);
           };
           const capWait = setTimeout(finish, remainingMs);
           capWait.unref?.();
@@ -396,7 +404,7 @@ export class JobManager {
         // back: the shell waits for it, for at most one limit more, so a
         // shell that goes on after that command still becomes a job.
         timer = setTimeout(() => {
-          if (limited.answering) timer = setTimeout(becomeJob, cap);
+          if (!disarmed && limited.answering) timer = setTimeout(becomeJob, cap);
           else becomeJob();
         }, cap);
       }

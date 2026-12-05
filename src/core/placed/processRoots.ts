@@ -3,7 +3,14 @@ export type ProcessGroupOwner = { owner: string; started: string };
 /** Explicit ownership of processes and declared groups; no command-line guessing (folders: `workingFolders`). */
 export class ProcessRoots {
   private readonly roots = new Map<number, string>();
-  private readonly rootEntries = new Map<number, { owner: string; started?: string }>();
+  private readonly rootEntries = new Map<
+    number,
+    {
+      owner: string;
+      started?: string;
+      recover?: (live: { started?: string; parent?: number }) => string | undefined;
+    }
+  >();
   private readonly groups = new Map<number, ProcessGroupOwner>();
   private readonly protectedRoots = new Set<number>();
 
@@ -21,11 +28,20 @@ export class ProcessRoots {
   }
 
   /** Binds `started` to the exact registration returned by `add`, returning a setter for async birth reads. */
-  addWithBirth(pid: number, owner: string, protect = false): {
+  addWithBirth(
+    pid: number,
+    owner: string,
+    protect = false,
+    recover?: (live: { started?: string; parent?: number }) => string | undefined,
+  ): {
     release: () => void;
     setStarted: (started: string) => void;
   } {
-    const entry: { owner: string; started?: string } = { owner };
+    const entry: {
+      owner: string;
+      started?: string;
+      recover?: (live: { started?: string; parent?: number }) => string | undefined;
+    } = { owner, ...(recover ? { recover } : {}) };
     this.roots.set(pid, owner);
     this.rootEntries.set(pid, entry);
     if (protect) this.protectedRoots.add(pid);
@@ -40,6 +56,21 @@ export class ProcessRoots {
         if (this.rootEntries.get(pid) === entry) entry.started = started;
       },
     };
+  }
+
+  /** Recovers an unpinned birth for an exact `addWithBirth` registration when a prior read was unavailable. */
+  recoverStarted(
+    pid: number,
+    live: { started?: string; parent?: number },
+  ): string | undefined {
+    const entry = this.rootEntries.get(pid);
+    if (!entry) return undefined;
+    if (entry.started) return entry.started;
+    const recovered = entry.recover?.(live);
+    if (recovered && this.rootEntries.get(pid) === entry) {
+      entry.started = recovered;
+    }
+    return entry.started;
   }
 
   startedOf(pid: number): string | undefined {

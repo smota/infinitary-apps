@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { inCrewShell } from "./loopbackCaller";
 import { type ProcessReading, processesFromPs } from "./processResources";
+import { processRoots } from "./processRoots";
 import { claimShellGroup, ShellGroups } from "./shellGroups";
 
 // The captain's choice on the command door's review (INF-3901): a program in a
@@ -380,7 +381,45 @@ describe("a Claude crewmate's shell on Windows", () => {
     expect(jobsDuringLead).toEqual([{ group: WIN_SHELL, started: WIN_SHELL_BIRTH }]);
     expect(groups.of(WIN_SHELL)).toBeUndefined();
     expect(groups.jobsForClose("task-w")).toEqual([{ group: WIN_SHELL, started: WIN_SHELL_BIRTH }]);
+    groups.retainClosed(WIN_SHELL + 100, "task-w", "win:2");
     groups.releaseClosedJobs("task-w", jobsDuringLead);
-    expect(groups.jobsForClose("task-w")).toEqual([]);
+    expect(groups.jobsForClose("task-w")).toEqual([{ group: WIN_SHELL + 100, started: "win:2" }]);
+  });
+
+  it("recovers an unpinned exact spawn root birth without accepting an unverified root", async () => {
+    const groups = new ShellGroups();
+    const pid = 11208;
+    const birth = "win:134077410811034412";
+    let recoverAllowed = true;
+    const { release } = processRoots.addWithBirth(pid, "task-recover", true, (live) =>
+      recoverAllowed && live.parent === WIN_APP ? live.started : undefined,
+    );
+    try {
+      const recovered = await claimShellGroup(groups, "task-recover", WIN_SHELL, {
+        appPid: WIN_APP,
+        platform: "win32",
+        read: async () => winRows(pid),
+        jobs: { leadOwn: async (_p, s) => ({ started: s ?? WIN_SHELL_BIRTH, adopted: true }) },
+      });
+      expect(recovered).toBe(true);
+      expect(processRoots.startedOf(pid)).toBe(birth);
+    } finally {
+      release();
+    }
+
+    // An unverified root added without addWithBirth recovery is still refused.
+    const unverifiedRelease = processRoots.add(pid, "task-unverified", true);
+    try {
+      recoverAllowed = false;
+      const unverified = await claimShellGroup(groups, "task-unverified", WIN_SHELL, {
+        appPid: WIN_APP,
+        platform: "win32",
+        read: async () => winRows(pid),
+        jobs: { leadOwn: async (_p, s) => ({ started: s ?? WIN_SHELL_BIRTH, adopted: true }) },
+      });
+      expect(unverified).toBe(false);
+    } finally {
+      unverifiedRelease();
+    }
   });
 });

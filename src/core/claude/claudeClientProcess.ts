@@ -52,6 +52,7 @@ export function claudeClientSpawn(input: {
   stderr?: (data: string) => void;
   owner?: string;
   exit?: ClaudeClientExit;
+  readTable?: typeof readWindowsTable;
 }): NonNullable<Options["spawnClaudeCodeProcess"]> {
   return (options) => {
     const child = spawn(options.command, options.args, {
@@ -65,16 +66,29 @@ export function claudeClientSpawn(input: {
     input.exit?.watch(child);
     if (input.owner !== undefined && child.pid) {
       const pid = child.pid;
-      const { release, setStarted } = processRoots.addWithBirth(pid, input.owner, true);
+      let exited = false;
+      const { release, setStarted } = processRoots.addWithBirth(pid, input.owner, true, (live) =>
+        !exited &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        live.parent === process.pid &&
+        live.started
+          ? live.started
+          : undefined,
+      );
       if (hostPlatform() === "win32") {
-        void readWindowsTable()
+        void (input.readTable ?? readWindowsTable)()
           .then((rows) => {
+            if (exited) return;
             const row = rows?.find((candidate) => candidate.pid === pid && !candidate.exited);
             if (row?.started) setStarted(row.started);
           })
           .catch(() => {});
       }
-      child.once("exit", release);
+      child.once("exit", () => {
+        exited = true;
+        release();
+      });
     }
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (data: string) => input.stderr?.(data));

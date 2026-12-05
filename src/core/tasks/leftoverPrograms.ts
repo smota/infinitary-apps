@@ -198,12 +198,58 @@ export async function sweepLeftovers(input: LeftoverSweep): Promise<LeftoversRep
         )
       : [];
   const programs = [...paused, ...endedHolders];
-  if (reading.status !== "checked") {
+  let holdersStatus: LeftoversReport["holders"] = reading.status;
+  const endedOrGone = (program: ProgramOutcome) =>
+    program.outcome === "ended" || program.outcome === "gone";
+  if (
+    input.holders?.ownedGroups?.length &&
+    holdersStatus === "checked" &&
+    endedHolders.length > 0 &&
+    programs.every(endedOrGone)
+  ) {
+    const post = await findFolderHolders([], input.holders);
+    if (post.status !== "checked") {
+      holdersStatus = post.status;
+    } else if (post.holders.length > 0) {
+      const lateEnded = await Promise.all(
+        post.holders.map((holder) =>
+          endHolder(holder, input.graceMs !== undefined ? { graceMs: input.graceMs } : {}),
+        ),
+      );
+      for (const item of lateEnded) {
+        if (!programs.some((existing) => existing.pid === item.pid && existing.started === item.started)) {
+          programs.push(item);
+        }
+      }
+      if (lateEnded.every(endedOrGone)) {
+        const finalCheck = await findFolderHolders([], input.holders);
+        if (finalCheck.status !== "checked") {
+          holdersStatus = finalCheck.status;
+        } else if (finalCheck.holders.length > 0) {
+          for (const holder of finalCheck.holders) {
+            if (
+              !programs.some(
+                (existing) => existing.pid === holder.pid && existing.started === holder.started,
+              )
+            ) {
+              programs.push({
+                pid: holder.pid,
+                started: holder.started,
+                name: holder.name,
+                outcome: "stillRunning",
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  if (holdersStatus !== "checked") {
     const keptInFile = keepLeftovers(input.taskFolder, unfinished, programs);
     return {
       stops,
       programs,
-      holders: reading.status,
+      holders: holdersStatus,
       ...handedTo,
       ...keepsReport,
       ...(keptInFile ? { keptInFile } : {}),
@@ -252,24 +298,18 @@ export type PlacedTasksPart = {
   state(task: string): { closed: boolean };
 };
 
-async function releaseCheckedJobs(
+function releaseCheckedJobs(
   shellGroups: Pick<ShellGroups, "releaseClosedJobs"> | undefined,
   owner: string,
   ownedGroups: ReadonlyArray<{ group: number; started?: string }>,
   report: LeftoversReport,
-  holdersOptions: HolderOptions,
-): Promise<void> {
+): void {
   if (!shellGroups || report.holders !== "checked") return;
-  if (ownedGroups.length === 0) {
-    shellGroups.releaseClosedJobs(owner, ownedGroups);
+  if (
+    ownedGroups.length > 0 &&
+    report.programs.some((program) => program.outcome !== "ended" && program.outcome !== "gone")
+  ) {
     return;
-  }
-  if (report.programs.some((program) => program.outcome !== "ended" && program.outcome !== "gone")) {
-    return;
-  }
-  if (report.programs.length > 0) {
-    const post = await findFolderHolders([], { ...holdersOptions, ownedGroups });
-    if (post.status !== "checked" || post.holders.length > 0) return;
   }
   shellGroups.releaseClosedJobs(owner, ownedGroups);
 }
@@ -320,7 +360,7 @@ export function placedLeftovers(
       holders: holdersOptions,
       ...timing,
     });
-    await releaseCheckedJobs(timing.shellGroups, task, ownedGroups, report, holdersOptions);
+    releaseCheckedJobs(timing.shellGroups, task, ownedGroups, report);
     return report;
   };
 }
@@ -501,7 +541,7 @@ export class LeftoverPrograms {
       ...(this.options.stopTimeMs !== undefined ? { stopTimeMs: this.options.stopTimeMs } : {}),
       ...(this.options.graceMs !== undefined ? { graceMs: this.options.graceMs } : {}),
     });
-    await releaseCheckedJobs(this.options.shellGroups, taskId, ownedGroups, report, holdersOptions);
+    releaseCheckedJobs(this.options.shellGroups, taskId, ownedGroups, report);
     noteLeftovers(tasks, taskId, report);
     // The line already names each kept job, so a record that cannot be written loses no word of it.
     try {

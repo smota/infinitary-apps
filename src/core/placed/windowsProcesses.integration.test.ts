@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { bundleAxiProcess } from "../../../tests/helpers/axiProcessBundle";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
 import { AxiChannel } from "../axi/channel";
+import { claudeClientSpawn } from "../claude/claudeClientProcess";
 import { withCrewShell } from "../claude/claudeCrewShell";
 import { hostEnv } from "../hostEnv";
 import { JobManager } from "../jobs/jobManager";
@@ -21,7 +22,6 @@ import { endHolder, findFolderHolders } from "./folderHolders";
 import { JOURNAL_FILE, LoadLine } from "./loadLine";
 import { loopbackCaller } from "./loopbackCaller";
 import { descendsFrom, readProcesses } from "./processResources";
-import { processRoots } from "./processRoots";
 import { ShellGroups } from "./shellGroups";
 import {
   readWindowsLoopbackOwners,
@@ -151,7 +151,8 @@ function writeProbe(dir: string, ownerPort?: number): void {
     .replace(/\\/g, "/");
   writeFileSync(
     join(dir, "probe.js"),
-    `${ownerPort ? `const os=require('node:net').connect(${ownerPort},'127.0.0.1');os.on('close',()=>process.exit(0));os.on('error',()=>process.exit(0));` : ""}const k=require(${JSON.stringify(koffi)});
+    `require('node:fs').writeFileSync(process.argv[2]+'.spawn', JSON.stringify({pid:process.pid}));
+${ownerPort ? `const os=require('node:net').connect(${ownerPort},'127.0.0.1');os.on('close',()=>process.exit(0));os.on('error',()=>process.exit(0));` : ""}const k=require(${JSON.stringify(koffi)});
 const k32=k.load('kernel32.dll');
 const GetConsoleWindow=k32.func('void* __stdcall GetConsoleWindow()');
 const GetCurrentProcess=k32.func('void* __stdcall GetCurrentProcess()');
@@ -220,13 +221,23 @@ const ownerServer = createServer((socket) => {
 await new Promise((res) => ownerServer.listen(0, "127.0.0.1", res));
 const ownerAddr = ownerServer.address();
 const ownerPort = typeof ownerAddr === "object" && ownerAddr ? ownerAddr.port : 0;
-const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "," + JSON.stringify(String(ownerPort)) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "," + JSON.stringify(String(ownerPort)) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.once('spawn',()=>console.log('spawn:'+c.pid));c.once('error',(e)=>console.log('error:'+e.message));let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
 let preGrand = 0;
 let preGrandStarted = "";
+let preGrandLaunchError = "";
 try {
   const preLine = await new Promise((res, rej) => {
     let out = "";
-    preChild.stdout.on("data", (d) => { out += d.toString(); if (out.includes("\\n")) res(out.trim()); });
+    preChild.stdout.on("data", (d) => {
+      out += d.toString();
+      const lines = out.split(/\\r?\\n/);
+      for (const raw of lines.slice(0, -1)) {
+        const line = raw.trim();
+        if (line.startsWith("spawn:")) preGrand = Number(line.slice(6));
+        else if (line.startsWith("error:")) preGrandLaunchError = line.slice(6);
+        else if (line.length > 0) { res(line); return; }
+      }
+    });
     preChild.once("exit", (c) => rej(new Error("preChild exited " + c)));
   });
   const [prePidStr, preBirth] = preLine.split(" ");
@@ -252,6 +263,15 @@ try {
     ownerServer.close();
   }
   if (stopRefused) throw new Error("standInApp failed to terminate preGrand");
+  if (preGrand > 0 && !preGrandStarted) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      try { process.kill(preGrand, 0); await new Promise((r) => setTimeout(r, 50)); } catch { preGrand = 0; break; }
+    }
+    if (preGrand > 0) throw new Error("standInApp preGrand remained alive after socket close");
+  } else if (preGrand === 0 && !preGrandLaunchError) {
+    throw new Error("standInApp preGrand launch state was never reported");
+  }
 }
 console.log(JSON.stringify({
   outcome,
@@ -396,19 +416,35 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       socket.on("close", () => sockets.delete(socket));
     });
     const koffiPath = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
-    const { child, first } = start(
-      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8)))process.exit(1);console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
+    const { child } = start(
+      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8)))process.exit(1);console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.once('spawn',()=>console.log('spawn:'+c.pid));c.once('error',(e)=>console.log('error:'+e.message));let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
     );
     const leaderExited = once(child, "exit").catch(() => undefined);
     const leader = child.pid ?? 0;
     const restarted = new WindowsJobs();
+    let spawnedGrandPid = 0;
+    let grandLaunchError = "";
     let grandchild = 0;
     let grandchildBirth = "";
     let started: string | undefined;
     let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
     let grandStillHolds: boolean | null = null;
+    const readyLine = new Promise<string>((resolve) => {
+      let buf = "";
+      child.stdout?.on("data", (d) => {
+        buf += d.toString();
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? "";
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (line.startsWith("spawn:")) spawnedGrandPid = Number(line.slice(6));
+          else if (line.startsWith("error:")) grandLaunchError = line.slice(6);
+          else if (line.length > 0) resolve(line);
+        }
+      });
+    });
     try {
-      const [grandRaw, grandBirth] = (await first).split(" ");
+      const [grandRaw, grandBirth] = (await readyLine).split(" ");
       grandchild = Number(grandRaw);
       grandchildBirth = grandBirth ?? "";
       expect(grandchild).toBeGreaterThan(0);
@@ -433,6 +469,11 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       } finally {
         try {
           ownerDrained = await closeOwnerSockets(server, sockets);
+          if (spawnedGrandPid > 0 && !grandchildBirth) {
+            await expect.poll(() => alive(spawnedGrandPid), { timeout: 10_000 }).toBe(false);
+          } else if (spawnedGrandPid === 0 && !grandLaunchError) {
+            expect(grandLaunchError).toBeTruthy();
+          }
         } finally {
           try {
             if (child.exitCode === null && child.signalCode === null) {
@@ -540,25 +581,23 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     expect(prefix).toMatch(/infinitary-crew-shell$/);
     const node = process.execPath.replace(/\\/g, "/");
     const command = `"${node}" "${program.replace(/\\/g, "/")}" > /dev/null 2>&1 & echo started`;
-    const child = spawn(bash ?? "bash", ["-c", `'${prefix}' '${command}'`], {
+    const child = claudeClientSpawn({ owner: "task" })({
+      command: bash ?? "bash",
+      args: ["-c", `'${prefix}' '${command}'`],
       cwd: dir,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+      signal: new AbortController().signal,
     });
-    children.push(child);
-    const { release: releaseRoot, setStarted } = processRoots.addWithBirth(child.pid ?? 0, "task");
-    const preRows = await readWindowsTable();
-    const childBirth = preRows?.find((r) => r.pid === child.pid)?.started;
-    if (childBirth) setStarted(childBirth);
+    const childExited = once(child, "exit");
+    child.stdin?.end();
+    children.push(child as ChildProcess);
     let output = "";
     child.stdout?.on("data", (chunk) => {
       output += chunk.toString();
     });
     let left: number | undefined;
     try {
-      const [code] = await once(child, "exit");
-      releaseRoot();
+      const [code] = await childExited;
       expect({ code, output: output.trim() }).toEqual({ code: 0, output: "started" });
       const socket = await server.next();
       const ends = { clientPort: socket.remotePort ?? 0, serverPort: socket.localPort ?? 0 };
@@ -627,12 +666,15 @@ require('node:fs').writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({pid
 setInterval(()=>{},1000);
 `,
     );
+    const spawnFile = join(dir, "grand.spawn.json");
     const interScript = join(dir, "inter.js");
     writeFileSync(
       interScript,
       `const { spawn } = require('node:child_process');
-spawn(process.execPath, [${JSON.stringify(grandScript)}], { cwd: ${JSON.stringify(outsideDir)}, detached: true, stdio: 'ignore', windowsHide: true });
-process.exit(0);
+const fs = require('node:fs');
+const c = spawn(process.execPath, [${JSON.stringify(grandScript)}], { cwd: ${JSON.stringify(outsideDir)}, detached: true, stdio: 'ignore', windowsHide: true });
+c.once('spawn', () => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.stringify({ pid: c.pid })); process.exit(0); });
+c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.stringify({ error: e.message })); process.exit(1); });
 `,
     );
     let closed = false;
@@ -641,22 +683,41 @@ process.exit(0);
     const node = process.execPath.replace(/\\/g, "/");
     const realLeadOwn = windowsJobs.leadOwn.bind(windowsJobs);
     let leadCheck:
-      | { pid: number; started?: string; adopted: boolean; inJobAtRelease: boolean }
+      | {
+          pid: number;
+          started?: string;
+          adopted: boolean;
+          inJobAtRelease: boolean;
+          payloadRanBeforeRelease: boolean;
+          verifiedMembers: number;
+        }
       | undefined;
     const leadSpy = vi
       .spyOn(windowsJobs, "leadOwn")
       .mockImplementation(async (pid, expectedStarted, rows) => {
         const result = await realLeadOwn(pid, expectedStarted, rows);
-        const membersAtRelease = result ? windowsJobs.members()?.get(pid) : undefined;
+        const payloadRanBeforeRelease = existsSync(outFile);
+        const membersAtRelease = result ? (windowsJobs.members()?.get(pid) ?? []) : [];
+        const tableAtRelease = result ? await readProcesses() : null;
+        const verifiedMembers = membersAtRelease.filter((memberPid) => {
+          const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
+          return Boolean(
+            row?.started?.match(/^win:\d+$/) &&
+              row.jobs?.some((j) => j.group === pid && j.started === result?.started),
+          );
+        });
         leadCheck = {
           pid,
           ...(result?.started ? { started: result.started } : {}),
           adopted: result?.adopted ?? false,
+          payloadRanBeforeRelease,
+          verifiedMembers: verifiedMembers.length,
           inJobAtRelease: Boolean(
             result?.adopted &&
               result.started &&
               windowsJobs.started(pid) === result.started &&
-              membersAtRelease?.includes(pid),
+              membersAtRelease.length > 0 &&
+              verifiedMembers.length >= 1,
           ),
         };
         return result;
@@ -669,7 +730,12 @@ process.exit(0);
         cwd: dir,
       });
       expect(outcome).toMatchObject({ kind: "done", exitCode: 0 });
-      expect(leadCheck).toMatchObject({ adopted: true, inJobAtRelease: true });
+      expect(leadCheck).toMatchObject({
+        adopted: true,
+        payloadRanBeforeRelease: false,
+        inJobAtRelease: true,
+      });
+      expect(leadCheck?.verifiedMembers).toBeGreaterThanOrEqual(1);
       await expect.poll(() => existsSync(outFile), { timeout: 10_000 }).toBe(true);
       grand = JSON.parse(readFileSync(outFile, "utf8")) as { pid: number; started: string };
       expect(grand.pid).toBeGreaterThan(0);
@@ -713,6 +779,16 @@ process.exit(0);
           await expect
             .poll(() => (alive(grand.pid) ? windowsRunHolds(grand.pid, grand.started) : false))
             .toBe(false);
+        } else if (existsSync(spawnFile)) {
+          const spawned = JSON.parse(readFileSync(spawnFile, "utf8")) as {
+            pid?: number;
+            error?: string;
+          };
+          if (spawned.pid) {
+            await expect.poll(() => alive(spawned.pid ?? 0), { timeout: 10_000 }).toBe(false);
+          } else {
+            expect(spawned.error).toBeTruthy();
+          }
         }
       }
       expect(ownerDrained).toBe(true);
@@ -776,6 +852,35 @@ process.exit(0);
       releaseBg({ started: "win:1", adopted: true });
       await new Promise((resolve) => setTimeout(resolve, 250));
       expect(existsSync(markerFile)).toBe(false);
+
+      // Also verify a cancelled foreground command settles within its cap without promotion
+      // even if a descendant keeps inherited stdout open past killForOwner.
+      const exits: string[] = [];
+      const capJobs = new JobManager({
+        onExit: (ev) => exits.push(ev.jobId),
+      });
+      const holdOpen = join(dir, "holdOpen.js");
+      writeFileSync(
+        holdOpen,
+        `const { spawn } = require("node:child_process");
+spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: ["ignore", 1, 2], windowsHide: true });
+setInterval(() => {}, 1000);
+`,
+      );
+      const startedCapAt = Date.now();
+      const capRun = capJobs.run({
+        ownerId: "task-cap-cancel",
+        command: `"${node}" "${holdOpen.replace(/\\/g, "/")}"`,
+        cwd: dir,
+        capMs: 300,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      capJobs.killForOwner("task-cap-cancel");
+      const capOutcome = await capRun;
+      expect(capOutcome).toMatchObject({ kind: "done", exitCode: null });
+      expect(Date.now() - startedCapAt).toBeLessThan(2000);
+      expect(capJobs.runningJobCount("task-cap-cancel")).toBe(0);
+      expect(exits).toEqual([]);
     } finally {
       spy.mockRestore();
     }
@@ -809,8 +914,10 @@ process.exit(0);
       expect(code).not.toBe(0);
       expect(existsSync(markerFile)).toBe(false);
 
-      // Also verify revoking the grant while claimShellGroup awaits leadOwn refuses payload execution.
-      const shellGroups = new ShellGroups();
+      // Also verify production Claude startup + real close during pending adoption refuses release
+      // while retaining the assigned job, and recovers when startup readWindowsTable() returns null.
+      let taskClosed = false;
+      const shellGroups = new ShellGroups((owner) => (owner === "task-close" ? !taskClosed : true));
       const liveChannel = await AxiChannel.open({
         spawner: forkChildProcess(await bundleAxiProcess()),
         binDir: AXI_BIN,
@@ -818,47 +925,71 @@ process.exit(0);
         keysDir: join(dir, "keys-live"),
         shellGroups,
       });
-      let releaseLead!: (value: { started: string; adopted: boolean }) => void;
-      const leadSpy = vi.spyOn(windowsJobs, "leadOwn").mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            releaseLead = resolve;
-          }),
-      );
+      const realLeadOwn = windowsJobs.leadOwn.bind(windowsJobs);
+      let enteredLead = false;
+      let releaseGate!: () => void;
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const leadSpy = vi
+        .spyOn(windowsJobs, "leadOwn")
+        .mockImplementationOnce(async (pid, expectedStarted, rows) => {
+          enteredLead = true;
+          const result = await realLeadOwn(pid, expectedStarted, rows);
+          await gatePromise;
+          return result;
+        });
       try {
-        const liveGrant = liveChannel.grant("task-revoke", {});
+        const liveGrant = liveChannel.grant("task-close", {});
         const liveEnv = withCrewShell(hostEnv(liveGrant.env), { path: [AXI_BIN] });
         const livePrefix = liveEnv.CLAUDE_CODE_SHELL_PREFIX ?? "";
-        const liveChild = spawn(
-          bash ?? "bash",
-          ["-c", `'${livePrefix}' 'echo ran > "${markerFile}"'`],
+        const liveChild = claudeClientSpawn({ owner: "task-close" })({
+          command: bash ?? "bash",
+          args: ["-c", `'${livePrefix}' 'echo ran > "${markerFile}"'`],
+          cwd: dir,
+          env: liveEnv,
+          signal: new AbortController().signal,
+        });
+        const liveExited = once(liveChild, "exit");
+        liveChild.stdin?.end();
+        children.push(liveChild as ChildProcess);
+        await expect.poll(() => enteredLead, { timeout: 10_000 }).toBe(true);
+        taskClosed = true;
+        const closeReport = await placedLeftovers(
           {
-            cwd: dir,
-            env: liveEnv,
-            stdio: ["ignore", "pipe", "pipe"],
-            windowsHide: true,
+            folders: () => ({ root: dir, work: dir, temp: dir }),
+            has: (owner) => owner === "task-close",
+            state: () => ({ closed: taskClosed }),
           },
-        );
-        children.push(liveChild);
-        const { release: releaseRoot, setStarted } = processRoots.addWithBirth(
-          liveChild.pid ?? 0,
-          "task-revoke",
-        );
-        try {
-          const liveRows = await readWindowsTable();
-          const liveBirth = liveRows?.find((r) => r.pid === liveChild.pid)?.started;
-          if (liveBirth) setStarted(liveBirth);
-          await expect
-            .poll(() => typeof releaseLead === "function", { timeout: 10_000 })
-            .toBe(true);
-          liveChannel.revoke("task-revoke");
-          releaseLead({ started: "win:1", adopted: true });
-          const [liveCode] = await once(liveChild, "exit");
-          expect(liveCode).not.toBe(0);
-          expect(existsSync(markerFile)).toBe(false);
-        } finally {
-          releaseRoot();
-        }
+          { graceMs: 1_000, shellGroups },
+        )("task-close", {});
+        expect(closeReport.holders).toBe("checked");
+        releaseGate();
+        const [liveCode] = await liveExited;
+        expect(liveCode).not.toBe(0);
+        expect(existsSync(markerFile)).toBe(false);
+
+        // Recovery after null startup read on a live production Claude client:
+        const recoverGrant = liveChannel.grant("task-recover", {});
+        const recoverEnv = withCrewShell(hostEnv(recoverGrant.env), { path: [AXI_BIN] });
+        const recoverPrefix = recoverEnv.CLAUDE_CODE_SHELL_PREFIX ?? "";
+        const recoverFile = join(dir, "recovered.txt").replace(/\\/g, "/");
+        const recoverChild = claudeClientSpawn({
+          owner: "task-recover",
+          readTable: async () => null,
+        })({
+          command: bash ?? "bash",
+          args: ["-c", `'${recoverPrefix}' 'echo ok > "${recoverFile}"'`],
+          cwd: dir,
+          env: recoverEnv,
+          signal: new AbortController().signal,
+        });
+        const recoverExited = once(recoverChild, "exit");
+        recoverChild.stdin?.end();
+        children.push(recoverChild as ChildProcess);
+        const [recoverCode] = await recoverExited;
+        expect(recoverCode).toBe(0);
+        expect(readFileSync(recoverFile, "utf8").trim()).toBe("ok");
       } finally {
         leadSpy.mockRestore();
         liveChannel.close();
@@ -942,6 +1073,13 @@ process.exit(0);
             expect(["sent", "gone"]).toContain(stopOutcome);
           }
           expect(stillHolding).toBe(false);
+        } else if (existsSync(join(dir, "left.json.spawn"))) {
+          const spawned = JSON.parse(readFileSync(join(dir, "left.json.spawn"), "utf8")) as {
+            pid?: number;
+          };
+          if (spawned.pid) {
+            await expect.poll(() => alive(spawned.pid ?? 0), { timeout: 10_000 }).toBe(false);
+          }
         }
       }
       expect(ownerDrained).toBe(true);
@@ -979,11 +1117,22 @@ setInterval(() => {}, 1000);
       process.execPath,
       [
         "-e",
-        `require("node:child_process").spawn(process.execPath, [${JSON.stringify(script)}], { detached: true, stdio: "ignore", windowsHide: true }); process.exit(1);`,
+        `const c = require("node:child_process").spawn(process.execPath, [${JSON.stringify(script)}], { detached: true, stdio: "ignore", windowsHide: true });
+c.once("spawn", () => { console.log("spawn:" + c.pid); process.exit(1); });
+c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });`,
       ],
-      { cwd: dir, stdio: "ignore", windowsHide: true },
+      { cwd: dir, stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
     );
     children.push(launcher);
+    let spawnedPid = 0;
+    let launchError = "";
+    launcher.stdout?.on("data", (chunk) => {
+      for (const raw of chunk.toString("utf8").split(/\r?\n/)) {
+        const line = raw.trim();
+        if (line.startsWith("spawn:")) spawnedPid = Number(line.slice(6));
+        else if (line.startsWith("error:")) launchError = line.slice(6);
+      }
+    });
     let drained = false;
     try {
       const [launcherCode] = await once(launcher, "exit");
@@ -992,8 +1141,11 @@ setInterval(() => {}, 1000);
       expect(alive(connectedPid)).toBe(true);
     } finally {
       drained = await closeOwnerSockets(owner, sockets);
-      if (connectedPid > 0) {
-        await expect.poll(() => alive(connectedPid), { timeout: 10_000 }).toBe(false);
+      const targetPid = connectedPid || spawnedPid;
+      if (targetPid > 0) {
+        await expect.poll(() => alive(targetPid), { timeout: 10_000 }).toBe(false);
+      } else {
+        expect(launchError).toBeTruthy();
       }
     }
     expect(drained).toBe(true);

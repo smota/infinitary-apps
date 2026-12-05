@@ -550,18 +550,31 @@ export class AxiChannel {
       const groups = this.options.shellGroups;
       const isAuthorized = () => this.byDigest.get(digestOf(key)) === grant;
       let kept = false;
+      let retainedStarted: string | undefined;
       if (groups && Number.isSafeInteger(pid) && pid > 0 && isAuthorized()) {
-        kept = await claimShellGroup(groups, grant.taskId, pid, { isAuthorized }).catch(
-          () => false,
-        );
+        kept = await claimShellGroup(groups, grant.taskId, pid, {
+          isAuthorized,
+          onRetained: (started) => {
+            retainedStarted = started;
+          },
+        }).catch(() => false);
         if (!kept) {
-          const retainedForClose = groups.jobsForClose(grant.taskId).some((j) => j.group === pid);
+          const taskClosed = !groups.isOpen(grant.taskId);
+          const grantRevoked = !isAuthorized();
+          const reason = taskClosed
+            ? "task closed"
+            : grantRevoked
+              ? "grant revoked"
+              : "claim failed";
+          if (retainedStarted) {
+            console.warn(
+              `[task-commands] retained shell group ${pid} (${retainedStarted}) for task ${grant.taskId} cleanup (${reason})`,
+            );
+          }
           console.warn(
-            retainedForClose
-              ? `[task-commands] retained shell group ${pid} for closed task ${grant.taskId} cleanup and refused release`
-              : hostPlatform() === "win32"
-                ? `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the Windows shell command was refused`
-                : `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
+            hostPlatform() === "win32"
+              ? `[task-commands] kept no released shell group for program ${pid} of task ${grant.taskId} (${reason}), so the Windows shell command was refused`
+              : `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
           );
         }
       }
