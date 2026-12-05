@@ -264,6 +264,7 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
   const leaderAlive = leaderRow && leaderRow.started === leaderStarted;
   const byPid = new Map(rawRows.map((row) => [row.pid, row]));
   const children = new Map();
+  let ambiguous = false;
   for (const row of rawRows) {
     if (row.parent <= 0) continue;
     if (row.parent === leader) {
@@ -273,7 +274,12 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
       if (!validDirect) continue;
     } else {
       const parentRow = byPid.get(row.parent);
-      if (!parentRow || parentRow.pid === row.pid || parentRow.created > row.created) continue;
+      if (!parentRow || parentRow.pid === row.pid || parentRow.created > row.created) {
+        if (!leaderAlive && row.created >= leaderBirth && row.created <= assignedAt) {
+          ambiguous = true;
+        }
+        continue;
+      }
     }
     const list = children.get(row.parent);
     if (list) list.push(row);
@@ -289,17 +295,17 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
     const next = children.get(row.pid);
     if (next) pending.push(...next);
   }
-  return descendants;
+  return { descendants, ambiguous };
 }
 
-function verifyDeparture(pid, expectedStarted) {
+function verifyDeparture(pid, expectedStarted, allowTableScan) {
   const probed = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => {
     const born = birthOf(proc);
     if (!born) return "unknown";
     return born === expectedStarted ? "alive" : "departed";
   });
   if (probed === "departed") return true;
-  if (probed === "alive" || probed === "unknown") return false;
+  if (probed === "alive" || probed === "unknown" || !allowTableScan) return false;
   const fresh = queryRawTable();
   if (!fresh) return false;
   return !fresh.some((row) => row.pid === pid && row.started === expectedStarted);
@@ -312,13 +318,17 @@ function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapsho
     if (!job) return "unreadable";
     try {
       let targets = snapshot;
+      let ambiguous = false;
       if (!targets) {
         const rawRows = queryRawTable();
         if (!rawRows) return "unreadable";
-        targets = collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime);
+        const collected = collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime);
+        targets = collected.descendants;
+        ambiguous = collected.ambiguous;
       }
       const alreadyInJob = new Set(jobMembers(job) ?? []);
-      let failed = false;
+      let failed = ambiguous;
+      const allowTableScan = snapshot === undefined;
       for (const target of targets) {
         if (alreadyInJob.has(target.pid)) continue;
         const result = withProcess(
@@ -334,7 +344,11 @@ function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapsho
         if (result === "ok" || result === "departed") continue;
         const freshMembers = new Set(jobMembers(job) ?? []);
         if (freshMembers.has(target.pid)) continue;
-        if (result === "failed" || result === "unknown" || !verifyDeparture(target.pid, target.started)) {
+        if (
+          result === "failed" ||
+          result === "unknown" ||
+          !verifyDeparture(target.pid, target.started, allowTableScan)
+        ) {
           failed = true;
         }
       }
@@ -352,12 +366,14 @@ function readTableWithJobs(activeJobs) {
   if (!raw) return null;
   const rows = normalizeTable(raw);
   if (!activeJobs || activeJobs.length === 0) {
-    return { rows, endedLeaders: [], groups: [], unreadable: false };
+    return { rows, endedLeaders: [], checkedLeaders: [], groups: [] };
   }
   const nativeApi = system();
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const endedLeaders = [];
+  const checkedLeaders = [];
   const lists = new Map();
+  const startedByLeader = new Map();
   for (const jobSpec of activeJobs) {
     const job = nativeApi.openJob(C.JOB_ACCESS, 0, jobSpec.jobName);
     if (!job) return null;
@@ -365,9 +381,11 @@ function readTableWithJobs(activeJobs) {
       const pids = jobMembers(job);
       if (!pids) return null;
       if (pids.length === 0) {
-        endedLeaders.push(jobSpec.leader);
+        endedLeaders.push({ leader: jobSpec.leader, started: jobSpec.started });
       } else {
+        checkedLeaders.push({ leader: jobSpec.leader, started: jobSpec.started });
         lists.set(jobSpec.leader, pids);
+        startedByLeader.set(jobSpec.leader, jobSpec.started);
       }
     } finally {
       nativeApi.closeHandle(job);
@@ -385,19 +403,11 @@ function readTableWithJobs(activeJobs) {
     const row = byPid.get(pid);
     if (!row || !row.started) continue;
     const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
-    if (held === undefined) {
-      // Unreadable birth could be an exited process or access failure; verify via fresh table or fail unreadable.
-      const fresh = queryRawTable();
-      if (!fresh) return null;
-      if (fresh.some((candidate) => candidate.pid === pid && candidate.started === row.started)) {
-        return null;
-      }
-      continue;
-    }
+    if (held === undefined) return null;
     if (held !== row.started) continue;
-    verifiedGroups.push([pid, leader]);
+    verifiedGroups.push([pid, { leader, started: startedByLeader.get(leader) }]);
   }
-  return { rows, endedLeaders, groups: verifiedGroups, unreadable: false };
+  return { rows, endedLeaders, checkedLeaders, groups: verifiedGroups };
 }
 
 parentPort.on("message", (msg) => {
@@ -432,8 +442,9 @@ export type JoinStartedStatus = "adopted" | "failed" | "unreadable";
 export type ActiveJobSpec = { leader: number; jobName: string; started: string };
 export type TableWithJobsResult = {
   rows: ProcessReading[];
-  endedLeaders: number[];
-  groups: [number, number][];
+  endedLeaders: Array<{ leader: number; started: string }>;
+  checkedLeaders: Array<{ leader: number; started: string }>;
+  groups: [number, { leader: number; started: string }][];
 };
 
 type WorkerRequestBody =
@@ -480,7 +491,7 @@ export type WorkerTableStats = {
   bufferBytes: number;
 };
 
-const MAX_HUNG_WORKERS = 2;
+const MAX_HUNG_WORKERS = 4;
 
 /**
  * Single persistent, lazy-started worker thread for Windows FFI queries.
@@ -581,20 +592,12 @@ export class WindowsFfiWorkerClient {
             if (hung) {
               hung.unref();
               this.hungWorkers += 1;
-              let released = false;
-              const releaseSlot = () => {
-                if (released) return;
-                released = true;
-                this.hungWorkers = Math.max(0, this.hungWorkers - 1);
-              };
-              const slotGuard = setTimeout(releaseSlot, this.timeoutMs);
-              slotGuard.unref?.();
               void hung
                 .terminate()
                 .catch(() => undefined)
                 .finally(() => {
-                  clearTimeout(slotGuard);
-                  releaseSlot();
+                  this.hungWorkers = Math.max(0, this.hungWorkers - 1);
+                  this.pump();
                 });
             }
             resolve(null as T);

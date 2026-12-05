@@ -483,7 +483,7 @@ export class LoadLine {
       const repeated = this.held.some(
         (held) => held.taskId === taskId && held.pid === input?.pid && held.state === "waiting",
       );
-      const answer = await this.claimOnce(taskId, input);
+      const answer = await this.claimOnce(taskId, input, hold);
       if (!hold || !repeated || !answer.id || answer.state !== "waiting") return answer;
       // An unverified caller's wait asks again on the reading cadence (INF-3192).
       if (answer.reason === "unavailable") return answer;
@@ -492,7 +492,7 @@ export class LoadLine {
       if (hold.permitted && !hold.permitted())
         throw new Error("This task no longer has a load command.");
       // A start is told only from a fresh identity check, never from the wait.
-      return await this.claimOnce(taskId, input);
+      return await this.claimOnce(taskId, input, hold);
     } catch (error) {
       this.journal({
         event: "refuse",
@@ -557,7 +557,11 @@ export class LoadLine {
     return (this.options.processes ?? readProcesses)();
   }
 
-  private async claimOnce(taskId: string, input: LoadClaim): Promise<LoadClaimAnswer> {
+  private async claimOnce(
+    taskId: string,
+    input: LoadClaim,
+    hold?: { signal?: AbortSignal; permitted?: () => boolean },
+  ): Promise<LoadClaimAnswer> {
     this.check();
     const demand = loadDemandSchema.parse(input.demand);
     if (!Number.isSafeInteger(input.pid) || input.pid <= 0)
@@ -630,6 +634,9 @@ export class LoadLine {
       else row.group = 0;
     }
     if (awaitedLead) {
+      if (hold?.signal?.aborted) throw new Error("The run's request ended.");
+      if (hold?.permitted && !hold.permitted())
+        throw new Error("This task no longer has a load command.");
       this.check();
       if (this.leavesForMove(taskId, row.pid, row.started)) throw this.moveRefusal();
       if (most !== undefined && demand.memoryBytes > most && !this.options.overridden?.(taskId))

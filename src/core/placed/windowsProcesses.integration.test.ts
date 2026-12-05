@@ -328,12 +328,20 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       try {
         process.kill(grandchild);
       } catch {}
-      windowsJobs.members();
-      restarted.members();
+      if (alive(leader)) {
+        const leaderExit = once(child, "exit").catch(() => undefined);
+        try {
+          child.kill();
+        } catch {}
+        await leaderExit;
+      }
+      await expect
+        .poll(
+          () => (windowsJobs.members()?.has(leader) ?? false) || (restarted.members()?.has(leader) ?? false),
+          { timeout: 10_000 },
+        )
+        .toBe(false);
     }
-    await expect
-      .poll(() => (windowsJobs.members()?.has(leader) ?? false) || (restarted.members()?.has(leader) ?? false))
-      .toBe(false);
     expect(new WindowsJobs().adopt(leader, started ?? "")).toBe(false);
   });
 

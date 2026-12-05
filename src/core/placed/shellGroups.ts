@@ -103,6 +103,11 @@ export async function claimShellGroup(
         started?: string,
         rows?: readonly ProcessReading[],
       ) => Promise<string | undefined> | string | undefined;
+      leadOwn?: (
+        pid: number,
+        started?: string,
+        rows?: readonly ProcessReading[],
+      ) => Promise<{ started: string; adopted: boolean } | undefined>;
     };
   } = {},
 ): Promise<boolean> {
@@ -113,7 +118,14 @@ export async function claimShellGroup(
   if (!row || row.exited) return false;
   if ((options.platform ?? hostPlatform()) === "win32") {
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
-    const started = await (options.jobs ?? windowsJobs).lead(pid, row.started, rows);
+    const targetJobs = options.jobs ?? windowsJobs;
+    if (targetJobs.leadOwn) {
+      const result = await targetJobs.leadOwn(pid, row.started, rows);
+      if (!result) return false;
+      groups.add(pid, owner, result.started);
+      return result.adopted;
+    }
+    const started = await targetJobs.lead(pid, row.started, rows);
     if (!started) return false;
     groups.add(pid, owner, started);
     return true;

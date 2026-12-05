@@ -204,16 +204,25 @@ export function readWindowsLoopbackOwners(ends: LoopbackPorts): number[] | null 
   }
 }
 
-/** Loopback client owners paired with their birth stamp, preserving unresolved owners as undefined. */
+/** Loopback client owners paired with their birth stamp, verified across two TCP reads. */
 export function readWindowsLoopbackOwnersWithBirth(
   ends: LoopbackPorts,
 ): Array<{ pid: number; started: string | undefined }> | null {
   const pids = readWindowsLoopbackOwners(ends);
   if (!pids) return null;
-  return pids.map((pid) => ({
+  if (pids.length === 0) return [];
+  const firstBirths = pids.map((pid) => ({
     pid,
     started: withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION, birthOf),
   }));
+  const confirmed = readWindowsLoopbackOwners(ends);
+  if (!confirmed) return null;
+  const stillOwns = new Set(confirmed);
+  return firstBirths.map(({ pid, started }) => {
+    if (!started || !stillOwns.has(pid)) return { pid, started: undefined };
+    const second = withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION, birthOf);
+    return { pid, started: second === started ? started : undefined };
+  });
 }
 
 function withProcess<T>(pid: number, access: number, read: (process: Handle) => T): T | undefined {
@@ -397,11 +406,15 @@ function jobMembers(job: Handle): number[] | null {
  * job sets no limit: nothing in it is slowed, capped or ended for being in it.
  */
 export class WindowsJobs {
-  private readonly jobs = new Map<number, { handle: Handle; started: string; adopted: boolean }>();
+  private readonly jobs = new Map<
+    number,
+    { handle: Handle; started: string; adopted: boolean; order: number; assignedAtFiletime: string }
+  >();
   private readonly pending = new Map<
     number,
-    { started: string; promise: Promise<{ started: string; adopted: boolean } | undefined> }
+    { started: string; order: number; promise: Promise<{ started: string; adopted: boolean } | undefined> }
   >();
+  private nextOrder = 1;
 
   /** Whether `pid` with `started` has completed descendant adoption. */
   isAdopted(pid: number, started: string): boolean {
@@ -419,13 +432,37 @@ export class WindowsJobs {
     rows?: readonly ProcessReading[],
   ): Promise<{ started: string; adopted: boolean } | undefined> {
     const held = this.jobs.get(pid);
-    if (held && held.started === started) {
-      if (held.adopted) return { started: held.started, adopted: true };
-      return undefined;
+    if (held && held.started === started && held.adopted) {
+      return { started: held.started, adopted: true };
     }
     const inflight = this.pending.get(pid);
     if (inflight) {
       return started === undefined || inflight.started === started ? inflight.promise : undefined;
+    }
+    if (held && held.started === started && !held.adopted) {
+      // Retry incomplete adoption on the same retained leader without creating a second job.
+      const order = held.order;
+      const leaderBirth = held.started;
+      const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
+      const retry = (async () => {
+        try {
+          const status = await windowsFfiWorker.joinStarted(
+            jobName(pid, leaderBirth),
+            pid,
+            leaderBirth,
+            held.assignedAtFiletime,
+            targets,
+          );
+          const adopted = status === "adopted";
+          const current = this.jobs.get(pid);
+          if (current && current.started === leaderBirth) current.adopted = adopted;
+          return { started: leaderBirth, adopted };
+        } finally {
+          if (this.pending.get(pid)?.promise === retry) this.pending.delete(pid);
+        }
+      })();
+      this.pending.set(pid, { started: leaderBirth, order, promise: retry });
+      return retry;
     }
     let name: string | undefined;
     let birth: string | undefined;
@@ -473,13 +510,20 @@ export class WindowsJobs {
       const existing = this.jobs.get(pid);
       return existing?.started === birth ? { started: birth, adopted: existing.adopted } : undefined;
     }
+    const order = this.nextOrder++;
     const job = createdJob;
     const jobTitle = name;
     const leaderBirth = birth;
     const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
     if (targets && targets.length === 0) {
       this.jobs.delete(pid);
-      this.jobs.set(pid, { handle: job, started: leaderBirth, adopted: true });
+      this.jobs.set(pid, {
+        handle: job,
+        started: leaderBirth,
+        adopted: true,
+        order,
+        assignedAtFiletime,
+      });
       return { started: leaderBirth, adopted: true };
     }
     const adoption = (async () => {
@@ -493,7 +537,13 @@ export class WindowsJobs {
         );
         const adopted = status === "adopted";
         if (!this.jobs.has(pid)) {
-          this.jobs.set(pid, { handle: job, started: leaderBirth, adopted });
+          this.jobs.set(pid, {
+            handle: job,
+            started: leaderBirth,
+            adopted,
+            order,
+            assignedAtFiletime,
+          });
         } else {
           system().closeHandle(job);
         }
@@ -502,7 +552,7 @@ export class WindowsJobs {
         if (this.pending.get(pid)?.promise === adoption) this.pending.delete(pid);
       }
     })();
-    this.pending.set(pid, { started: leaderBirth, promise: adoption });
+    this.pending.set(pid, { started: leaderBirth, order, promise: adoption });
     return adoption;
   }
 
@@ -530,7 +580,13 @@ export class WindowsJobs {
     try {
       const job = system().openJob(JOB_ACCESS, 0, jobName(pid, started));
       if (!job) return false;
-      this.jobs.set(pid, { handle: job, started, adopted: true });
+      this.jobs.set(pid, {
+        handle: job,
+        started,
+        adopted: true,
+        order: this.nextOrder++,
+        assignedAtFiletime: "0",
+      });
       return true;
     } catch {
       return false;
@@ -538,19 +594,30 @@ export class WindowsJobs {
   }
 
   activeSpecs(): ActiveJobSpec[] {
-    return [...this.jobs].map(([leader, { started }]) => ({
+    const entries: Array<ActiveJobSpec & { order: number }> = [];
+    for (const [leader, { started, order }] of this.jobs) {
+      entries.push({ leader, jobName: jobName(leader, started), started, order });
+    }
+    for (const [leader, { started, order }] of this.pending) {
+      if (!this.jobs.has(leader)) {
+        entries.push({ leader, jobName: jobName(leader, started), started, order });
+      }
+    }
+    entries.sort((a, b) => a.order - b.order);
+    return entries.map(({ leader, jobName: name, started }) => ({
       leader,
-      jobName: jobName(leader, started),
+      jobName: name,
       started,
     }));
   }
 
-  releaseEnded(leaders: readonly number[]): void {
-    if (leaders.length === 0) return;
+  releaseEnded(ended: ReadonlyArray<{ leader: number; started: string }>): void {
+    if (ended.length === 0) return;
     const { closeHandle } = system();
-    for (const leader of leaders) {
+    for (const { leader, started } of ended) {
+      if (this.pending.has(leader)) continue;
       const entry = this.jobs.get(leader);
-      if (!entry) continue;
+      if (!entry || entry.started !== started) continue;
       closeHandle(entry.handle);
       this.jobs.delete(leader);
     }
@@ -605,10 +672,13 @@ export async function readWindowsProcesses(
   jobs.releaseEnded(result.endedLeaders);
   const groups = new Map(result.groups);
   for (const row of result.rows) {
-    const group = groups.get(row.pid) ?? 0;
-    row.group = group;
-    const started = group ? jobs.started(group) : undefined;
-    if (started) row.groupStarted = started;
+    const entry = groups.get(row.pid);
+    if (!entry || jobs.started(entry.leader) !== entry.started) {
+      row.group = 0;
+      continue;
+    }
+    row.group = entry.leader;
+    row.groupStarted = entry.started;
   }
   return result.rows;
 }
