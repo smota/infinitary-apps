@@ -983,9 +983,11 @@ setInterval(() => {}, 1000);
       expect(alive(connectedPid)).toBe(true);
     } finally {
       drained = await closeOwnerSockets(owner, sockets);
+      if (connectedPid > 0) {
+        await expect.poll(() => alive(connectedPid), { timeout: 10_000 }).toBe(false);
+      }
     }
     expect(drained).toBe(true);
-    await expect.poll(() => alive(connectedPid), { timeout: 10_000 }).toBe(false);
   });
 
   it("finds and ends a program working in a closed task's folder", async () => {
