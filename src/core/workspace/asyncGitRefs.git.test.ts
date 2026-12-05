@@ -1,7 +1,7 @@
-import { execFile as execFileCallback } from "node:child_process";
-import { appendFileSync, constants, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { execFile as execFileCallback, spawn } from "node:child_process";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFileCallback);
@@ -810,47 +810,59 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       rmSync(packedPath, { force: true });
       await execFileAsync("mkfifo", [packedPath]);
       let settledBeforeWriter = false;
-      let fastResult: Awaited<ReturnType<typeof tryResolveDispatchBaseFast>> | "pending" =
-        "pending";
-      const fastPromise = tryResolveDispatchBaseFast(fifoRepo, "origin", {
-        objectsKey: fifoSnap.objectsKey,
-        oids: new Map([[fifoSha, fifoSnap.looseExists]]),
-      }).then((value) => {
-        settledBeforeWriter = true;
-        fastResult = value;
+      let fastResult: unknown = "pending";
+      const moduleUrl = pathToFileURL(resolve("src/core/workspace/asyncGitRefs.ts")).href;
+      const script = [
+        `import { tryResolveDispatchBaseFast } from ${JSON.stringify(moduleUrl)};`,
+        `const res = await tryResolveDispatchBaseFast(${JSON.stringify(fifoRepo)}, "origin", {`,
+        `  objectsKey: ${JSON.stringify(fifoSnap.objectsKey)},`,
+        `  oids: new Map([[${JSON.stringify(fifoSha)}, ${JSON.stringify(fifoSnap.looseExists)}]]),`,
+        `});`,
+        `process.stdout.write(JSON.stringify({ res: res ?? null }));`,
+      ].join("\n");
+      const readerProc = spawn(process.execPath, ["--input-type=module", "-e", script], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      readerProc.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      readerProc.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      let exited = false;
+      const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+        readerProc.once("error", (err) => {
+          exited = true;
+          rejectExit(err);
+        });
+        readerProc.once("exit", (code) => {
+          exited = true;
+          resolveExit(code);
+        });
       });
       let unblockTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([
-          fastPromise,
-          new Promise<void>((_resolve, reject) => {
+        const exitCode = await Promise.race([
+          exitPromise,
+          new Promise<never>((_resolve, reject) => {
             unblockTimer = setTimeout(
               () => reject(new Error("FIFO fast-path read blocked instead of deferring")),
               1_000,
             );
           }),
         ]);
+        expect(exitCode, stderr).toBe(0);
+        settledBeforeWriter = true;
+        fastResult = (JSON.parse(stdout) as { res: unknown }).res ?? undefined;
         expect(settledBeforeWriter).toBe(true);
         expect(fastResult).toBeUndefined();
       } finally {
         if (unblockTimer) clearTimeout(unblockTimer);
-        // If a regression blocked `open`, keep retrying writer unblock until `fastPromise` settles and joins.
-        if (!settledBeforeWriter) {
-          const deadline = Date.now() + 5_000;
-          while (!settledBeforeWriter && Date.now() < deadline) {
-            const writer = await open(
-              packedPath,
-              constants.O_WRONLY | (constants.O_NONBLOCK ?? 0),
-            ).catch(() => undefined);
-            if (writer) {
-              await writer.close().catch(() => {});
-            }
-            await Promise.race([
-              fastPromise.catch(() => {}),
-              new Promise((resolve) => setTimeout(resolve, 15)),
-            ]);
-          }
-          await fastPromise;
+        if (!exited) {
+          readerProc.kill("SIGKILL");
+          await exitPromise.catch(() => {});
         }
       }
     }
@@ -872,6 +884,26 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ).toBeUndefined();
     }
     await expect(workspace.dispatchBase(badQuoteCfg, "origin", { fetch: false })).rejects.toThrow();
+
+    // Unterminated quoted subsection header after valid [remote "origin"] must defer to Git.
+    const { clone: badSectionCfg, sha: badSectionSha } = await initRemoteAndClone("main");
+    await git(badSectionCfg, ["pack-refs", "--all"]);
+    const badSectionSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badSectionCfg, badSectionSha)
+        : undefined;
+    appendFileSync(join(badSectionCfg, ".git", "config"), '\n[user "unfinished]\n\tname = x\n');
+    if (badSectionSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badSectionCfg, "origin", {
+          objectsKey: badSectionSnap.objectsKey,
+          oids: new Map([[badSectionSha, badSectionSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(
+      workspace.dispatchBase(badSectionCfg, "origin", { fetch: false }),
+    ).rejects.toThrow();
 
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");

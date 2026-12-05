@@ -1,6 +1,46 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { runDirectSubprocess, type SubprocessErrorPayload } from "./gitSubprocess.ts";
+
+const require = createRequire(import.meta.url);
+const SYNCHRONIZE = 0x00100000;
+const WAIT_OBJECT_0 = 0;
+
+type WindowsCancelEventApi = {
+  openEvent: (access: number, inherit: number, name: string) => unknown;
+  waitForSingleObject: (handle: unknown, ms: number) => number;
+  closeHandle: (handle: unknown) => number;
+};
+
+let cachedCancelEventApi: WindowsCancelEventApi | null | undefined;
+
+function windowsCancelEventApi(): WindowsCancelEventApi | null {
+  if (cachedCancelEventApi !== undefined) return cachedCancelEventApi;
+  if (process.platform !== "win32") {
+    cachedCancelEventApi = null;
+    return null;
+  }
+  try {
+    const koffi = require("koffi") as {
+      load: (lib: string) => { func: (sig: string) => (...args: never[]) => unknown };
+    };
+    const kernel32 = koffi.load("kernel32.dll");
+    cachedCancelEventApi = {
+      openEvent: kernel32.func(
+        "void * __stdcall OpenEventW(uint32_t access, int32_t inherit, const char16_t *name)",
+      ) as WindowsCancelEventApi["openEvent"],
+      waitForSingleObject: kernel32.func(
+        "uint32_t __stdcall WaitForSingleObject(void *handle, uint32_t ms)",
+      ) as WindowsCancelEventApi["waitForSingleObject"],
+      closeHandle: kernel32.func(
+        "int32_t __stdcall CloseHandle(void *handle)",
+      ) as WindowsCancelEventApi["closeHandle"],
+    };
+  } catch {
+    cachedCancelEventApi = null;
+  }
+  return cachedCancelEventApi;
+}
 
 export type GitRunnerRequest =
   | { cancel: number }
@@ -11,7 +51,7 @@ export type GitRunnerRequest =
       env: NodeJS.ProcessEnv;
       maxBuffer: number;
       timeoutMs?: number;
-      cancelPath?: string;
+      cancelEventName?: string;
       observeLaunch?: boolean;
       observeQueue?: boolean;
       paceMs?: number;
@@ -92,13 +132,37 @@ port.listen((msg) => {
     env,
     maxBuffer,
     timeoutMs,
-    cancelPath,
+    cancelEventName,
     observeLaunch,
     observeQueue,
     paceMs,
   } = msg;
-  const isCancelled = () => cancelledIds.has(id) || (cancelPath ? existsSync(cancelPath) : false);
+  const cancelApi = cancelEventName ? windowsCancelEventApi() : null;
+  let cancelEventHandle: unknown =
+    cancelEventName && cancelApi ? cancelApi.openEvent(SYNCHRONIZE, 0, cancelEventName) : null;
+  const closeCancelEvent = () => {
+    if (cancelEventHandle && cancelApi) {
+      try {
+        cancelApi.closeHandle(cancelEventHandle);
+      } catch {
+        // Best-effort kernel handle close.
+      }
+      cancelEventHandle = null;
+    }
+  };
+  if (cancelEventName && !cancelEventHandle) {
+    // Fail closed when out-of-band cancellation state cannot be opened.
+    cancelledIds.delete(id);
+    port.send({ id, error: abortPayload() });
+    return;
+  }
+  const isCancelled = () =>
+    cancelledIds.has(id) ||
+    (cancelEventHandle !== null &&
+      cancelApi !== null &&
+      cancelApi.waitForSingleObject(cancelEventHandle, 0) === WAIT_OBJECT_0);
   if (isCancelled()) {
+    closeCancelEvent();
     cancelledIds.delete(id);
     port.send({ id, error: abortPayload() });
     return;
@@ -117,6 +181,7 @@ port.listen((msg) => {
         const startRun = () => {
           active.delete(id);
           if (isCancelled()) {
+            closeCancelEvent();
             cancelledIds.delete(id);
             port.send({ id, error: abortPayload() });
             releaseSlot();
@@ -138,6 +203,7 @@ port.listen((msg) => {
             { file, args, env, maxBuffer, timeoutMs, ownGroup: false },
             (result) => {
               settled = true;
+              closeCancelEvent();
               active.delete(id);
               cancelledIds.delete(id);
               releaseSlot();

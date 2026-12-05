@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -11,8 +10,10 @@ import { git } from "@core/workspace/git";
 import * as gitProcess from "@core/workspace/gitProcess";
 import { WorkspaceService } from "@core/workspace/workspaceService";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { launchApp } from "../../../tests/e2e/launch";
 import { freshDatabase } from "../../../tests/helpers/database";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
+import { ADD_PROJECT_WORDS } from "../../renderer/src/settings/addProjectWords";
 import { ProjectFileRules } from "./projectFileRules";
 
 vi.mock("../utilityQos", async (importOriginal) =>
@@ -1230,9 +1231,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
       );
 
       // Refused containment must surface as a typed GitWorkerFailureError, never an ordinary Error,
-      // and must never launch the child binary (verified via filesystem canary independent of pending replies).
+      // must never cross the admission boundary to dispatch, and must never launch the child binary.
       await gitProcess.terminateGitWorkerForTest();
       const admissionCanaryFile = join(scratchDir("infinitary-admission-canary-"), "ran.txt");
+      let dispatchesDuringRefusal = 0;
+      gitProcess.setGitRunnerDispatchObserverForTest(() => {
+        dispatchesDuringRefusal += 1;
+      });
       gitProcess.setGitWorkerFailContainmentForTest(true);
       try {
         await expect(
@@ -1249,39 +1254,63 @@ describe("ProjectFileRules minute-pass stalls", () => {
               ),
           ),
         ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+        expect(dispatchesDuringRefusal).toBe(0);
         expect(existsSync(admissionCanaryFile)).toBe(false);
       } finally {
+        gitProcess.setGitRunnerDispatchObserverForTest(undefined);
         gitProcess.setGitWorkerFailContainmentForTest(false);
       }
 
-      // Delayed cancellation after IPC submission (short 25ms pace) must still prevent child spawn
-      // via the synchronous cancel-marker launch boundary.
+      // Prime runner lastSpawnAt so the next call enters the pace queue (`waitMs > 0`),
+      // then delay IPC cancel delivery (150ms > 40ms pace) so only the out-of-band
+      // Windows cancellation event prevents child spawn at the launch boundary.
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          gitProcess.runGitProcess(process.execPath, ["-e", "0"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
       const delayCanaryFile = join(scratchDir("infinitary-delay-canary-"), "ran.txt");
       const delayAbort = new AbortController();
       const delayReason = new Error("delayed-ipc-cancel");
-      const delayCall = gitProcess.withBackgroundGitGate(
-        {
-          wait: async () => {},
-          paceMs: () => 25,
-        },
-        () =>
-          gitProcess.runGitProcess(
-            process.execPath,
-            ["-e", "require('fs').writeFileSync(process.argv[1], 'ran')", delayCanaryFile],
-            {
-              env: process.env,
-              maxBuffer: 1024 * 1024,
-              signal: delayAbort.signal,
-            },
-          ),
-      );
-      delayAbort.abort(delayReason);
-      await expect(delayCall).rejects.toMatchObject({
-        name: "AbortError",
-        cause: delayReason,
+      let markDelayQueued!: () => void;
+      const delayQueued = new Promise<void>((resolveQueued) => {
+        markDelayQueued = resolveQueued;
       });
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
-      expect(existsSync(delayCanaryFile)).toBe(false);
+      gitProcess.setGitProcessLaunchObserver(undefined, (args) => {
+        if (args.includes(delayCanaryFile)) markDelayQueued();
+      });
+      gitProcess.setGitWorkerCancelIpcDelayForTest(150);
+      try {
+        const delayCall = gitProcess.withBackgroundGitGate(
+          {
+            wait: async () => {},
+            paceMs: () => 40,
+          },
+          () =>
+            gitProcess.runGitProcess(
+              process.execPath,
+              ["-e", "require('fs').writeFileSync(process.argv[1], 'ran')", delayCanaryFile],
+              {
+                env: process.env,
+                maxBuffer: 1024 * 1024,
+                signal: delayAbort.signal,
+              },
+            ),
+        );
+        await delayQueued;
+        delayAbort.abort(delayReason);
+        await expect(delayCall).rejects.toMatchObject({
+          name: "AbortError",
+          cause: delayReason,
+        });
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 60));
+        expect(existsSync(delayCanaryFile)).toBe(false);
+      } finally {
+        gitProcess.setGitWorkerCancelIpcDelayForTest(0);
+      }
 
       // Unexpected loss of the runner itself (without calling `terminateGitWorkerForTest`)
       // must settle in-flight work with GitWorkerFailureError, reap contained children via the
@@ -1483,123 +1512,91 @@ describe("ProjectFileRules minute-pass stalls", () => {
       .toBe(true);
   });
 
-  it.runIf(
-    process.platform === "win32" &&
-      existsSync(resolve("node_modules/electron/dist/electron.exe")) &&
-      existsSync(resolve("out/main/gitProcess.js")),
-  )(
-    "runs no-fetch branch selection in Electron utilityProcess with ELECTRON_RUN_AS_NODE unset",
+  it.runIf(process.platform === "win32")(
+    "runs startup and minute-sweep no-fetch project-file checks through the disposable Electron app runner",
     async () => {
+      expect(existsSync(resolve("out/main/gitProcess.js"))).toBe(true);
       const repo = await makeRepo(25, false);
-      const probeDir = scratchDir("infinitary-electron-git-");
-      const probeScript = join(probeDir, "probe.cjs");
-      const resultFile = join(probeDir, "result.json");
-      const userDataDir = join(probeDir, "user-data");
-      const entryPath = resolve("out/main/gitProcess.js");
-      writeFileSync(
-        probeScript,
-        `const fs = require("node:fs");
-const { app, utilityProcess } = require("electron");
-const resultFile = ${JSON.stringify(resultFile)};
-process.on("uncaughtException", (err) => {
-  fs.writeFileSync(resultFile, JSON.stringify({ step: "uncaught", error: String(err) }));
-  app.exit(1);
-});
-fs.writeFileSync(resultFile, JSON.stringify({ step: "boot" }));
-app.setPath("userData", ${JSON.stringify(userDataDir)});
-const repoPath = ${JSON.stringify(repo.path)};
-const entryPath = ${JSON.stringify(entryPath)};
-app.whenReady().then(() => {
-  fs.writeFileSync(resultFile, JSON.stringify({ step: "ready" }));
-  const child = utilityProcess.fork(entryPath, [], {
-    serviceName: "Infinitary Git Probe",
-    env: process.env,
-    stdio: "inherit",
-  });
-  let finished = false;
-  child.once("exit", (code) => {
-    if (finished) return;
-    fs.writeFileSync(resultFile, JSON.stringify({ step: "child-exit", code }));
-    app.exit(1);
-  });
-  const seenArgs = [];
-  child.on("message", (msg) => {
-    fs.writeFileSync(resultFile, JSON.stringify({ step: "msg", msg }));
-    if (msg && msg.id === 1) {
-      if (msg.error || msg.stdout.trim() !== ${JSON.stringify(repo.sha)}) {
-        fs.writeFileSync(resultFile, JSON.stringify({ step: 1, msg }));
-        app.exit(1);
-        return;
-      }
-      const args2 = ["-C", repoPath, "rev-parse", "--verify", "origin/main"];
-      seenArgs.push(...args2);
-      child.postMessage({
-        id: 2,
-        file: "git",
-        args: args2,
-        env: { ...process.env },
-        maxBuffer: 1024 * 1024,
-        paceMs: 0,
-      });
-    } else if (msg && msg.id === 2) {
-      finished = true;
-      const ok = !msg.error && msg.stdout.trim() === ${JSON.stringify(repo.sha)} && !seenArgs.includes("fetch");
-      fs.writeFileSync(resultFile, JSON.stringify({ step: 2, ok, stdout: msg.stdout, error: msg.error }));
-      child.kill();
-      app.exit(ok ? 0 : 1);
-    }
-  });
-  child.once("spawn", () => {
-    fs.writeFileSync(resultFile, JSON.stringify({ step: "spawned", pid: child.pid }));
-    const args1 = ["-C", repoPath, "rev-parse", "--verify", "HEAD"];
-    seenArgs.push(...args1);
-    child.postMessage({
-      id: 1,
-      file: "git",
-      args: args1,
-      env: { ...process.env },
-      maxBuffer: 1024 * 1024,
-      paceMs: 0,
-    });
-  });
-  setTimeout(() => app.exit(2), 15000);
-});
-`,
-      );
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      delete env.ELECTRON_RUN_AS_NODE;
-      delete env.NODE_OPTIONS;
-      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-        const electronChild = spawn(
-          resolve("node_modules/electron/dist/electron.exe"),
-          [probeScript],
-          { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+      // Point origin at a nonexistent local path so any `git fetch` fails immediately.
+      await git(repo.path, ["remote", "set-url", "origin", join(repo.path, ".missing-origin")]);
+
+      const waitUntil = async (
+        predicate: () => Promise<boolean>,
+        timeoutMs: number,
+        label: string,
+      ) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      const userDataDir = scratchDir("infinitary-e2e-runner-userdata-");
+      const homeDir = scratchDir("infinitary-e2e-runner-home-");
+      const gitEnv = {
+        GIT_CONFIG_GLOBAL: join(homeDir, ".gitconfig"),
+        GIT_CONFIG_NOSYSTEM: "1",
+      };
+
+      const app1 = await launchApp({ userDataDir, homeDir, withMockProvider: true, env: gitEnv });
+      try {
+        await app1.page.getByRole("button", { name: "Settings", exact: true }).click();
+        await app1.page.getByRole("tab", { name: "Projects", exact: true }).click();
+        await app1.app.evaluate(({ dialog }, path) => {
+          dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
+        }, repo.path);
+        await app1.page
+          .locator("[data-add-project]")
+          .getByRole("button", { name: ADD_PROJECT_WORDS.folderHere })
+          .click();
+        await waitUntil(
+          async () => {
+            const repos = await app1.page.evaluate(() => window.infinitary.repos.list());
+            return repos.some((entry) => entry.path === repo.path);
+          },
+          15_000,
+          "added project in app1",
         );
-        let stderr = "";
-        electronChild.stdout?.resume();
-        electronChild.stderr?.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        const timer = setTimeout(() => {
-          electronChild.kill("SIGKILL");
-          const state = existsSync(resultFile)
-            ? readFileSync(resultFile, "utf8")
-            : "no-result-file";
-          rejectExit(
-            new Error(`Electron utilityProcess probe timed out: ${state}\nstderr: ${stderr}`),
-          );
-        }, 10_000);
-        electronChild.once("error", (err) => {
-          clearTimeout(timer);
-          rejectExit(err);
-        });
-        electronChild.once("exit", (code) => {
-          clearTimeout(timer);
-          resolveExit(code);
-        });
-      });
-      expect(exitCode).toBe(0);
-      expect(JSON.parse(readFileSync(resultFile, "utf8"))).toMatchObject({ step: 2, ok: true });
+      } finally {
+        await app1.close();
+      }
+
+      const app2 = await launchApp({ userDataDir, homeDir, withMockProvider: true, env: gitEnv });
+      try {
+        // Startup tick must read Check 25 from sha1 without fetch.
+        await waitUntil(
+          async () => {
+            const res = await app2.page.evaluate(() => window.infinitary.automation.list());
+            const rules = Array.isArray(res)
+              ? res
+              : ((res as { rules?: Array<{ name: string }> }).rules ?? []);
+            return rules.some((rule) => rule.name === "Check 25");
+          },
+          20_000,
+          "Check 25 adopted at startup",
+        );
+
+        // Advance origin/main to sha2 and wait for the real 60s minute sweep to pick up Check 26.
+        const sha2 = await commitRule(repo.path, 26, 60, "Inspect repo 26.");
+        await git(repo.path, ["update-ref", "refs/remotes/origin/main", sha2]);
+
+        await waitUntil(
+          async () => {
+            const res = await app2.page.evaluate(() => window.infinitary.automation.list());
+            const rules = Array.isArray(res)
+              ? res
+              : ((res as { rules?: Array<{ name: string }> }).rules ?? []);
+            return rules.some((rule) => rule.name === "Check 26");
+          },
+          80_000,
+          "Check 26 adopted on minute sweep",
+        );
+      } finally {
+        await app2.close();
+      }
     },
+    120_000,
   );
 });

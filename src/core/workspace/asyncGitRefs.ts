@@ -5,6 +5,7 @@ import type { DispatchBase } from "./workspaceService";
 
 const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/;
+const VALID_SECTION_INNER_PATTERN = /^[A-Za-z0-9.-]+(?:\s+"(?:[^"\\]|\\.)*")?$/;
 const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const REPO_FORMAT_VERSION_PATTERN =
@@ -231,6 +232,7 @@ function parseRemoteNames(config: string): Set<string> | undefined {
       const header = line.match(SECTION_HEADER_PATTERN);
       if (!header) return undefined;
       const inner = header[1]?.trim() ?? "";
+      if (!VALID_SECTION_INNER_PATTERN.test(inner)) return undefined;
       if (/^extensions$/i.test(inner)) return undefined;
       inCore = /^core$/i.test(inner);
       const remoteMatch = inner.match(REMOTE_SECTION_HEADER_PATTERN);

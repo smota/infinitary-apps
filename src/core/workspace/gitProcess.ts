@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fork, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostPlatform } from "../platform";
@@ -62,6 +62,13 @@ type WindowsJobApi = {
   assignProcessToJobObject: (job: WindowsHandle, process: WindowsHandle) => number;
   getExitCodeProcess: (process: WindowsHandle, code: number[]) => number;
   terminateJobObject: (job: WindowsHandle, exitCode: number) => number;
+  createEvent: (
+    attributes: null,
+    manualReset: number,
+    initialState: number,
+    name: string,
+  ) => WindowsHandle | null;
+  setEvent: (event: WindowsHandle) => number;
   closeHandle: (handle: WindowsHandle) => number;
 };
 
@@ -104,6 +111,12 @@ function windowsJobApi(): WindowsJobApi | null {
       terminateJobObject: kernel32.func(
         "int32_t __stdcall TerminateJobObject(void *job, uint32_t exitCode)",
       ) as WindowsJobApi["terminateJobObject"],
+      createEvent: kernel32.func(
+        "void * __stdcall CreateEventW(void *attributes, int32_t manualReset, int32_t initialState, const char16_t *name)",
+      ) as WindowsJobApi["createEvent"],
+      setEvent: kernel32.func(
+        "int32_t __stdcall SetEvent(void *event)",
+      ) as WindowsJobApi["setEvent"],
       closeHandle: kernel32.func(
         "int32_t __stdcall CloseHandle(void *handle)",
       ) as WindowsJobApi["closeHandle"],
@@ -216,6 +229,7 @@ function createNodeFallbackSpawner(): GitRunnerSpawner {
         windowsHide: true,
       });
       let exited = false;
+      const errorListeners: Array<(error: Error) => void> = [];
       let resolveSpawn: ((pid: number | undefined) => void) | undefined;
       const spawned = new Promise<number | undefined>((resolve) => {
         resolveSpawn = resolve;
@@ -233,9 +247,10 @@ function createNodeFallbackSpawner(): GitRunnerSpawner {
           if (exited || !child.connected) {
             throw new Error("Git runner IPC channel is disconnected");
           }
-          if (!child.send(message)) {
-            throw new Error("Git runner IPC send failed");
-          }
+          child.send(message, (err) => {
+            if (!err) return;
+            for (const listener of errorListeners) listener(err);
+          });
         },
         onMessage: (listener) => {
           child.on("message", (msg) => listener(msg as GitRunnerReply));
@@ -244,6 +259,7 @@ function createNodeFallbackSpawner(): GitRunnerSpawner {
           child.once("exit", (code) => listener(code));
         },
         onError: (listener) => {
+          errorListeners.push(listener);
           child.once("error", listener);
         },
         onDisconnect: (listener) => {
@@ -279,10 +295,24 @@ let launchObserver:
   | undefined;
 let queuedObserver: ((args: readonly string[]) => void) | undefined;
 let failContainmentForTest = false;
+let cancelIpcDelayMsForTest = 0;
+let dispatchObserverForTest: ((args: readonly string[]) => void) | undefined;
 
 /** Test-only hook to simulate Windows runner job-containment refusal. */
 export function setGitWorkerFailContainmentForTest(fail: boolean): void {
   failContainmentForTest = fail;
+}
+
+/** Test-only hook to delay IPC `{ cancel }` delivery while keeping out-of-band cancellation immediate. */
+export function setGitWorkerCancelIpcDelayForTest(delayMs: number): void {
+  cancelIpcDelayMsForTest = delayMs;
+}
+
+/** Test-only hook observing whether a run request crosses the admission boundary to `postMessage`. */
+export function setGitRunnerDispatchObserverForTest(
+  observer: ((args: readonly string[]) => void) | undefined,
+): void {
+  dispatchObserverForTest = observer;
 }
 
 /**
@@ -332,7 +362,7 @@ function abortError(signal: AbortSignal): Error {
 type PendingRunnerCall = {
   args: readonly string[];
   cmd: string;
-  cancelPath?: string;
+  cancelEventHandle?: WindowsHandle;
   signal?: AbortSignal;
   onAbort?: () => void;
   resolve: (stdout: string) => void;
@@ -343,7 +373,6 @@ type GitRunnerHandle = {
   runner: GitRunnerProcess;
   pending: Map<number, PendingRunnerCall>;
   jobHandle?: WindowsHandle;
-  cancelDir?: string;
   admitted: Promise<void>;
   retired: boolean;
   pid?: number;
@@ -351,15 +380,6 @@ type GitRunnerHandle = {
 
 let currentGitRunner: GitRunnerHandle | undefined;
 let nextRunnerCallId = 1;
-
-function cleanupCancelPath(cancelPath: string | undefined): void {
-  if (!cancelPath) return;
-  try {
-    rmSync(cancelPath, { force: true });
-  } catch {
-    // Ignore best-effort cleanup.
-  }
-}
 
 function retireRunner(handle: GitRunnerHandle, reason: string): void {
   if (handle.retired) return;
@@ -372,16 +392,10 @@ function retireRunner(handle: GitRunnerHandle, reason: string): void {
   }
   terminateAndCloseWindowsJob(handle.jobHandle);
   handle.jobHandle = undefined;
-  if (handle.cancelDir) {
-    try {
-      rmSync(handle.cancelDir, { recursive: true, force: true });
-    } catch {
-      // Ignore best-effort cleanup.
-    }
-    handle.cancelDir = undefined;
-  }
   for (const [id, entry] of handle.pending) {
     handle.pending.delete(id);
+    closeWindowsHandle(entry.cancelEventHandle);
+    entry.cancelEventHandle = undefined;
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
     entry.reject(new GitWorkerFailureError(reason));
   }
@@ -441,7 +455,8 @@ function ensureGitRunner(): GitRunnerHandle {
     const entry = pending.get(reply.id);
     if (!entry) return;
     pending.delete(reply.id);
-    cleanupCancelPath(entry.cancelPath);
+    closeWindowsHandle(entry.cancelEventHandle);
+    entry.cancelEventHandle = undefined;
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
     if ("stdout" in reply) {
       entry.resolve(reply.stdout);
@@ -517,32 +532,49 @@ async function runGitInWindowsWorker(
     throw new GitWorkerFailureError("Git runner retired before dispatch");
   }
 
+  let cancelEventName: string | undefined;
+  let cancelEventHandle: WindowsHandle | undefined;
+  if (signal) {
+    const api = windowsJobApi();
+    if (!api) {
+      throw new GitWorkerFailureError("Windows cancellation event API unavailable for Git runner");
+    }
+    const idForEvent = nextRunnerCallId;
+    cancelEventName = `Local\\infinitary-git-cancel-${process.pid}-${idForEvent}-${randomUUID()}`;
+    const created = api.createEvent(null, 1, 0, cancelEventName);
+    if (!created) {
+      throw new GitWorkerFailureError("Failed to create Windows cancellation event for Git runner");
+    }
+    cancelEventHandle = created;
+  }
+
   return new Promise((resolve, reject) => {
     const id = nextRunnerCallId++;
-    let cancelPath: string | undefined;
-    if (signal) {
-      if (!handle.cancelDir) {
-        handle.cancelDir = mkdtempSync(join(tmpdir(), "infinitary-git-cancel-"));
-      }
-      cancelPath = join(handle.cancelDir, `${id}.cancel`);
-    }
     const onAbort = () => {
-      if (cancelPath) {
-        try {
-          writeFileSync(cancelPath, "1");
-        } catch {
-          // Ignore best-effort cancel marker write; IPC cancel follows.
+      if (cancelEventHandle) {
+        const api = windowsJobApi();
+        if (!api?.setEvent(cancelEventHandle)) {
+          retireRunner(handle, "Failed to signal Windows Git cancellation event");
+          return;
         }
       }
-      try {
-        if (!handle.retired) handle.runner.postMessage({ cancel: id });
-      } catch (caught) {
-        retireRunner(handle, caught instanceof Error ? caught.message : String(caught));
+      const sendCancel = () => {
+        try {
+          if (!handle.retired) handle.runner.postMessage({ cancel: id });
+        } catch (caught) {
+          retireRunner(handle, caught instanceof Error ? caught.message : String(caught));
+        }
+      };
+      if (cancelIpcDelayMsForTest > 0) {
+        setTimeout(sendCancel, cancelIpcDelayMsForTest);
+      } else {
+        sendCancel();
       }
     };
-    handle.pending.set(id, { args, cmd, cancelPath, signal, onAbort, resolve, reject });
+    handle.pending.set(id, { args, cmd, cancelEventHandle, signal, onAbort, resolve, reject });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      dispatchObserverForTest?.(args);
       handle.runner.postMessage({
         id,
         file,
@@ -550,7 +582,7 @@ async function runGitInWindowsWorker(
         env,
         maxBuffer,
         timeoutMs,
-        ...(cancelPath ? { cancelPath } : {}),
+        ...(cancelEventName ? { cancelEventName } : {}),
         observeLaunch: launchObserver !== undefined,
         observeQueue: queuedObserver !== undefined,
         paceMs,
