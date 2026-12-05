@@ -59,7 +59,6 @@ export async function runGitProcess(
   if (gate) {
     await gate();
   }
-  launchObserver?.(args, signal, Date.now());
   const cmd = [file, ...args].join(" ");
   const ownGroup = (Boolean(timeoutMs) || signal !== undefined) && hostPlatform() !== "win32";
   return new Promise((resolve, reject) => {
@@ -67,6 +66,7 @@ export async function runGitProcess(
       reject(Object.assign(abortError(signal), { cmd, stdout: "", stderr: "" }));
       return;
     }
+    launchObserver?.(args, signal, Date.now());
     const child = spawn(file, args, { env: options.env, detached: ownGroup });
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     const bytes = { stdout: 0, stderr: 0 };

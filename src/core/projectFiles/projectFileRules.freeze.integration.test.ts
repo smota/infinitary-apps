@@ -737,7 +737,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       scheduler,
       repositories: () => [retryRepo, sweepRepo],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
-      staggerTimeoutMs: 500,
+      staggerTimeoutMs: 2_500,
       head: async (repoDir, fetch, signal) => {
         if (repoDir === retryRepo.path && retryCalls !== -1) {
           retryCalls += 1;
@@ -753,7 +753,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
             });
           }
         } else if (repoDir === sweepRepo.path && retryCalls >= 1 && signal) {
-          sweepSignal = signal;
+          sweepSignal ??= signal;
         }
         return (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
       },
@@ -835,9 +835,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(launches.some((l) => l.signal === retrySignal)).toBe(true);
     expect(launches.some((l) => l.signal === sweepSignal)).toBe(true);
     expect(launches.every((l) => !l.aborted)).toBe(true);
-    expect(launches.some((l) => l.cmd === "ls-tree")).toBe(true);
-    expect(launches.some((l) => l.cmd === "cat-file")).toBe(true);
-    expect(launches.some((l) => l.cmd === "rev-list")).toBe(true);
+    expect(launches.some((l) => l.signal === sweepSignal && l.cmd === "ls-tree")).toBe(true);
+    expect(launches.some((l) => l.signal === sweepSignal && l.cmd === "cat-file")).toBe(true);
+    expect(launches.some((l) => l.signal === sweepSignal && l.cmd === "rev-list")).toBe(true);
     for (let i = 1; i < launches.length; i += 1) {
       const current = launches[i];
       const previous = launches[i - 1];
