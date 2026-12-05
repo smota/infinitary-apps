@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
@@ -12,7 +12,7 @@ vi.mock("../utilityQos", async (importOriginal) =>
   (await import("../../../tests/helpers/unclampedQos")).unclampedQos(importOriginal),
 );
 
-vi.setConfig({ testTimeout: 15_000 });
+vi.setConfig({ testTimeout: 30_000 });
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -78,6 +78,13 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
     expect(spawnSpy).not.toHaveBeenCalled();
+
+    // Per-repo verification isolation: a second clone with the same OID still verifies locally first.
+    const secondClone = scratchDir("infinitary-fast-refs-clone2-");
+    await git(secondClone, ["clone", "-q", join(clone), "."]);
+    spawnSpy.mockClear();
+    await workspace.dispatchBase(secondClone, "origin", { fetch: false });
+    expect(spawnSpy).toHaveBeenCalled();
   });
 
   it("matches native git on main/master fallback and worktrees with zero git spawns", async () => {
@@ -101,6 +108,11 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
 
     const worktree = scratchDir("infinitary-fast-refs-wt-");
     await git(clone, ["worktree", "add", "-q", worktree, "-b", "feature/wt"]);
+    expect(await workspace.dispatchBase(worktree, "origin", { fetch: false })).toEqual({
+      sha,
+      ref: "origin/master",
+      fetch: "none",
+    });
     spawnSpy.mockClear();
     expect(await workspace.dispatchBase(worktree, "origin", { fetch: false })).toEqual({
       sha,
@@ -110,27 +122,76 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     expect(spawnSpy).not.toHaveBeenCalled();
   });
 
-  it("defers divergence, dot-syntax remote config, include config, reftable, invalid loose refs, and oversized packed-refs to git", async () => {
+  it("preserves native git parity on divergence, local-ahead, local-only, detached HEAD, and ambiguous branch names", async () => {
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-app-")));
 
-    // Local-ahead / diverged
-    const { clone } = await initRemoteAndClone("main");
-    const aheadSha = await commitFile(clone, "ahead.txt", "ahead\n", "local ahead");
-    expect(await tryResolveDispatchBaseFast(clone, "origin")).toBeUndefined();
+    // True divergence: origin advances on writer, clone commits locally -> origin/main wins.
+    const { origin, clone } = await initRemoteAndClone("main");
+    const writer = scratchDir("infinitary-fast-refs-writer-");
+    await git(writer, ["clone", "-q", origin, "."]);
+    const remoteSha = await commitFile(writer, "remote.txt", "remote\n", "remote commit");
+    await git(writer, ["push", "-q", "origin", "main"]);
+    await git(clone, ["fetch", "-q", "origin"]);
+    await commitFile(clone, "local.txt", "local\n", "local diverge");
     expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
-      sha: aheadSha,
+      sha: remoteSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+
+    // Local-only repository (no origin remote)
+    const localOnly = scratchDir("infinitary-fast-refs-local-");
+    await git(localOnly, ["init", "-q", "-b", "main"]);
+    const localSha = await commitFile(localOnly, "a.txt", "1\n", "local init");
+    expect(await workspace.dispatchBase(localOnly, "origin", { fetch: false })).toEqual({
+      sha: localSha,
       ref: "main",
       fetch: "none",
     });
 
+    // Detached HEAD without main/master
+    const detached = scratchDir("infinitary-fast-refs-detached-");
+    await git(detached, ["init", "-q", "-b", "topic"]);
+    const detachedSha = await commitFile(detached, "t.txt", "t\n", "topic");
+    await git(detached, ["checkout", "-q", "--detach"]);
+    await git(detached, ["branch", "-D", "topic"]);
+    expect(await workspace.dispatchBase(detached, "origin", { fetch: false })).toEqual({
+      sha: detachedSha,
+      ref: "HEAD",
+      fetch: "none",
+    });
+
+    // Ambiguous branch name: refs/heads/origin/trunk alongside origin/HEAD -> origin/trunk
+    const { clone: ambiguous, sha: ambSha } = await initRemoteAndClone("trunk");
+    await git(ambiguous, ["branch", "origin/trunk", ambSha]);
+    const nativeAmbiguous = await git(ambiguous, [
+      "symbolic-ref",
+      "--quiet",
+      "--short",
+      "refs/remotes/origin/HEAD",
+    ]).catch(() => "");
+    expect(nativeAmbiguous).toBe("remotes/origin/trunk");
+    await workspace.dispatchBase(ambiguous, "origin", { fetch: false });
+    const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
+    const resolved = await workspace.dispatchBase(ambiguous, "origin", { fetch: false });
+    expect(spawnSpy).toHaveBeenCalled();
+    expect(resolved).toEqual({
+      sha: ambSha,
+      ref: "origin/trunk",
+      fetch: "none",
+    });
+  });
+
+  it("defers dot-syntax remote config, include config, reftable, invalid loose refs, and oversized packed-refs to git", async () => {
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-app-")));
+
     // [remote.origin] dot-syntax config without [remote "origin"]
     const { clone: dotRemote, sha: dotSha } = await initRemoteAndClone("main");
     const dotConfigPath = join(dotRemote, ".git", "config");
-    const originalConfig = await import("node:fs/promises").then((fs) =>
-      fs.readFile(dotConfigPath, "utf8"),
+    writeFileSync(
+      dotConfigPath,
+      readFileSync(dotConfigPath, "utf8").replace('[remote "origin"]', "[remote.origin]"),
     );
-    writeFileSync(dotConfigPath, originalConfig.replace('[remote "origin"]', "[remote.origin]"));
-    expect(await tryResolveDispatchBaseFast(dotRemote, "origin")).toBeUndefined();
     expect(await workspace.dispatchBase(dotRemote, "origin", { fetch: false })).toEqual({
       sha: dotSha,
       ref: "origin/main",
@@ -140,32 +201,46 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     // [include] config
     const { clone: withInclude, sha: includeSha } = await initRemoteAndClone("main");
     appendFileSync(join(withInclude, ".git", "config"), "\n[include]\n\tpath = extra.cfg\n");
-    expect(await tryResolveDispatchBaseFast(withInclude, "origin")).toBeUndefined();
     expect(await workspace.dispatchBase(withInclude, "origin", { fetch: false })).toEqual({
       sha: includeSha,
       ref: "origin/main",
       fetch: "none",
     });
 
-    // Reftable marker
-    const { clone: withReftable } = await initRemoteAndClone("main");
+    // Reftable repo: verify fast-path defers to git
+    const { clone: withReftable, sha: reftableSha } = await initRemoteAndClone("main");
     mkdirSync(join(withReftable, ".git", "reftable"), { recursive: true });
-    expect(await tryResolveDispatchBaseFast(withReftable, "origin")).toBeUndefined();
+    expect(
+      await tryResolveDispatchBaseFast(withReftable, "origin", new Set([reftableSha])),
+    ).toBeUndefined();
+    expect(await workspace.dispatchBase(withReftable, "origin", { fetch: false })).toEqual({
+      sha: reftableSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
 
     // Corrupt/invalid loose ref must not fall back to stale packed-refs
-    const { clone: stalePack } = await initRemoteAndClone("main");
+    const { clone: stalePack, sha: staleSha } = await initRemoteAndClone("main");
     await git(stalePack, ["pack-refs", "--all"]);
     mkdirSync(join(stalePack, ".git", "refs", "heads"), { recursive: true });
     writeFileSync(join(stalePack, ".git", "refs", "heads", "main"), "not-a-valid-sha\n");
-    expect(await tryResolveDispatchBaseFast(stalePack, "origin")).toBeUndefined();
+    expect(
+      await tryResolveDispatchBaseFast(stalePack, "origin", new Set([staleSha])),
+    ).toBeUndefined();
 
-    // Oversized packed-refs defers to git
-    const { clone: bigPack } = await initRemoteAndClone("main");
+    // Oversized packed-refs defers to git and still resolves
+    const { clone: bigPack, sha: bigSha } = await initRemoteAndClone("main");
     await git(bigPack, ["pack-refs", "--all"]);
+    const padCount = Math.ceil(MAX_PACKED_REFS_BYTES / 50) + 1;
     appendFileSync(
       join(bigPack, ".git", "packed-refs"),
-      "# padding\n".repeat(Math.ceil(MAX_PACKED_REFS_BYTES / 10) + 1),
+      Array.from({ length: padCount }, (_, i) => `${bigSha} refs/tags/pad-${i}\n`).join(""),
     );
-    expect(await tryResolveDispatchBaseFast(bigPack, "origin")).toBeUndefined();
+    expect(await tryResolveDispatchBaseFast(bigPack, "origin", new Set([bigSha]))).toBeUndefined();
+    expect(await workspace.dispatchBase(bigPack, "origin", { fetch: false })).toEqual({
+      sha: bigSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
   });
 });

@@ -288,8 +288,8 @@ export class WorkspaceService {
   private readonly pool: WorktreePool | null;
   /** Serialize refreshes targeting the same main checkout. */
   private readonly refreshQueues = new Map<string, Promise<unknown>>();
-  /** Commit OIDs already verified via Git `^{commit}` so `fetch: false` fast-paths can trust them. */
-  private readonly verifiedCommits = new Set<string>();
+  /** Per-repository commit OIDs already verified via Git `^{commit}`. */
+  private readonly verifiedCommits = new Map<string, Set<string>>();
   /** One fetch from `origin` at a time per repository (`fetchDefaultBranch`). */
   private readonly fetchQueues = new Map<string, Promise<unknown>>();
 
@@ -804,12 +804,23 @@ export class WorkspaceService {
     { fetch: fetchFirst = true }: { fetch?: boolean } = {},
   ): Promise<DispatchBase> {
     if (!fetchFirst) {
-      const fast = await tryResolveDispatchBaseFast(repo, remoteName, this.verifiedCommits);
+      const fast = await tryResolveDispatchBaseFast(
+        repo,
+        remoteName,
+        this.verifiedCommits.get(repo) ?? new Set(),
+      );
       if (fast) return fast;
     }
     const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst);
-    if (this.verifiedCommits.size >= 1_000) this.verifiedCommits.clear();
-    this.verifiedCommits.add(result.sha.toLowerCase());
+    if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
+    let known = this.verifiedCommits.get(repo);
+    if (!known) {
+      known = new Set<string>();
+      this.verifiedCommits.set(repo, known);
+    } else if (known.size >= 20) {
+      known.clear();
+    }
+    known.add(result.sha.toLowerCase());
     return result;
   }
 

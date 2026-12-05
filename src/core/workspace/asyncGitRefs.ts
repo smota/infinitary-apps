@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
@@ -6,6 +6,7 @@ const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const REMOTE_SECTION_PATTERN = /^\s*\[remote\s+"([^"]+)"\]/gim;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
+const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
 const MAX_SYMREF_DEPTH = 5;
 /** Bound packed-refs parsing so large files defer to Git off the fast path. */
 export const MAX_PACKED_REFS_BYTES = 256 * 1024;
@@ -14,8 +15,8 @@ export const MAX_PACKED_REFS_BYTES = 256 * 1024;
  * Resolve `dispatchBase(repo, remoteName, { fetch: false })` from `.git`
  * files using async `fs.promises` without spawning `git`, returning
  * `undefined` whenever `git` is needed (missing/uncertain remote config,
- * reftable, includes, unverified commit OIDs, local != remote, large
- * packed-refs, or unreadable refs).
+ * reftable, includes, ambiguous short branch names, unverified commit OIDs,
+ * local != remote, large packed-refs, or unreadable refs).
  */
 export async function tryResolveDispatchBaseFast(
   repo: string,
@@ -161,12 +162,24 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
   return { resolveSymbolicRef, resolveCommitRef };
 }
 
+/**
+ * Read at most `MAX_PACKED_REFS_BYTES` directly from the open file handle so
+ * concurrent Git maintenance replacing `packed-refs` cannot bypass a size cap.
+ */
 async function loadPackedRefs(commonDir: string): Promise<Map<string, string> | null> {
   const path = join(commonDir, "packed-refs");
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    const info = await stat(path);
-    if (info.size > MAX_PACKED_REFS_BYTES) return null;
-    const content = await readFile(path, "utf8");
+    handle = await open(path, "r");
+    const buffer = Buffer.allocUnsafe(MAX_PACKED_REFS_BYTES + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > MAX_PACKED_REFS_BYTES) return null;
+    const content = buffer.subarray(0, offset).toString("utf8");
     const refs = new Map<string, string>();
     for (const line of content.split(/\r?\n/)) {
       if (!line || line.startsWith("#") || line.startsWith("^")) continue;
@@ -180,14 +193,22 @@ async function loadPackedRefs(commonDir: string): Promise<Map<string, string> | 
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ENOTDIR" ? new Map() : null;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
 async function resolveDefaultBranchName(refs: RefReader): Promise<string | undefined> {
   const originHead = await refs.resolveSymbolicRef("refs/remotes/origin/HEAD");
   if (originHead === undefined) return undefined;
-  if (originHead?.startsWith("refs/remotes/origin/")) {
-    return originHead.slice("refs/remotes/origin/".length);
+  if (originHead) {
+    if (!originHead.startsWith("refs/remotes/origin/")) return undefined;
+    const branch = originHead.slice("refs/remotes/origin/".length);
+    if (!SIMPLE_BRANCH_PATTERN.test(branch)) return undefined;
+    // If `refs/heads/origin/<branch>` also exists, Git's `--short` ref disambiguation differs.
+    const ambiguous = await refs.resolveCommitRef(`refs/heads/origin/${branch}`);
+    if (ambiguous !== null) return undefined;
+    return branch;
   }
   for (const name of ["main", "master"]) {
     const [remoteSha, localSha] = await Promise.all([
@@ -199,8 +220,11 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
   }
   const headTarget = await refs.resolveSymbolicRef("HEAD");
   if (headTarget === undefined) return undefined;
-  if (headTarget?.startsWith("refs/heads/")) {
-    return headTarget.slice("refs/heads/".length);
+  if (headTarget) {
+    if (!headTarget.startsWith("refs/heads/")) return undefined;
+    const branch = headTarget.slice("refs/heads/".length);
+    if (!SIMPLE_BRANCH_PATTERN.test(branch)) return undefined;
+    return branch;
   }
   return "main";
 }

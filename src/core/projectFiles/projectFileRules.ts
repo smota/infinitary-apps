@@ -99,6 +99,8 @@ type Reading = {
   told?: string;
 };
 
+const STAGGER_STEP_TIMEOUT_MS = 5_000;
+
 export class ProjectFileRules {
   private readonly readings = new Map<string, Reading>();
   /** Each captain merge's landed commits, read once: a commit's history never changes. */
@@ -154,8 +156,18 @@ export class ProjectFileRules {
       while (generation === this.staggerGeneration) {
         const next = this.staggerPending.values().next();
         if (next.done) break;
-        this.staggerPending.delete(next.value);
-        await this.read(next.value, { fetch: false });
+        const repoId = next.value;
+        this.staggerPending.delete(repoId);
+        if (!this.options.repositories().some((repo) => repo.id === repoId)) continue;
+        // Bound how long one stalled repository can hold the background queue.
+        let stepTimeout: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.read(repoId, { fetch: false }),
+          new Promise<void>((resolve) => {
+            stepTimeout = setTimeout(resolve, STAGGER_STEP_TIMEOUT_MS);
+          }),
+        ]);
+        if (stepTimeout !== undefined) clearTimeout(stepTimeout);
         if (generation !== this.staggerGeneration || this.staggerPending.size === 0) break;
         const delayMs = Math.min(
           50,
@@ -247,9 +259,7 @@ export class ProjectFileRules {
    * have started before what the asker needs, such as a fetch or a click.
    */
   read(repoId: string, ask: { fetch: boolean }): Promise<void> {
-    if (this.staggerPending.delete(repoId) && this.staggerPending.size === 0) {
-      this.cancelStagger();
-    }
+    this.staggerPending.delete(repoId);
     const reading = this.readingOf(repoId);
     if (reading.running) {
       if (reading.again) {
