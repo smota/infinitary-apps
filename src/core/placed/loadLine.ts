@@ -569,6 +569,9 @@ export class LoadLine {
     // Before the table read, so an unreadable table cannot keep the wrapper waiting.
     if (!input.parent && this.leavesForMove(taskId, input.pid)) throw this.moveRefusal();
     const rows = await this.rowsFor(input.pid);
+    if (hold?.signal?.aborted) throw new Error("The run's request ended.");
+    if (hold?.permitted && !hold.permitted())
+      throw new Error("This task no longer has a load command.");
     this.check();
     // A Windows leader's group is set below in the sampler's shared table too,
     // which is what the job it now leads makes true for later readings.
@@ -621,17 +624,17 @@ export class LoadLine {
       throw new Error(
         `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
       );
+    let group = row.group;
     let awaitedLead = false;
     const jobs = this.jobs();
     const needsAdoption =
-      row.group !== row.pid ||
+      group !== row.pid ||
       (jobs && "isAdopted" in jobs && typeof jobs.isAdopted === "function"
         ? !jobs.isAdopted(row.pid, row.started)
         : false);
     if (needsAdoption && jobs) {
       awaitedLead = true;
-      if ((await jobs.lead(row.pid, row.started)) === row.started) row.group = row.pid;
-      else row.group = 0;
+      if ((await jobs.lead(row.pid, row.started)) === row.started) group = row.pid;
     }
     if (awaitedLead) {
       if (hold?.signal?.aborted) throw new Error("The run's request ended.");
@@ -646,7 +649,7 @@ export class LoadLine {
       if (hostPlatform() === "win32" && windowsRunHolds(row.pid, row.started) !== true)
         throw new Error("The run's process is not running; nothing started.");
     }
-    if (row.group !== row.pid)
+    if (group !== row.pid)
       throw new Error(
         "The run must ask from its own process group through infinitary-load-axi run. Run the command again through it; on Windows a run that asked that way may have taken a number whose earlier group is still running, and its next start gets another.",
       );
@@ -658,13 +661,20 @@ export class LoadLine {
         ? byPid.get(input.caller ?? 0)
         : undefined;
     const parentRow = row.parent === ADOPTER_PID ? undefined : (byPid.get(row.parent) ?? named);
-    const callerAlive =
-      parentRow &&
-      !parentRow.exited &&
-      (!awaitedLead ||
-        hostPlatform() !== "win32" ||
-        windowsRunHolds(parentRow.pid, parentRow.started) === true);
-    const caller = callerAlive ? { pid: parentRow.pid, started: parentRow.started } : undefined;
+    let caller: { pid: number; started: string } | undefined;
+    if (parentRow && !parentRow.exited) {
+      if (awaitedLead && hostPlatform() === "win32") {
+        const holds = windowsRunHolds(parentRow.pid, parentRow.started);
+        if (holds === false) {
+          this.left.add(`${row.pid}:${row.started}`);
+          throw new Error(CALLER_GONE);
+        }
+        if (holds === null) {
+          return { state: "waiting", ahead: 0, reason: "unavailable" };
+        }
+      }
+      caller = { pid: parentRow.pid, started: parentRow.started };
+    }
     const existing = this.held.find((held) => held.pid === row.pid && held.started === row.started);
     if (existing) {
       if (

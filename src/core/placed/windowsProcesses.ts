@@ -415,6 +415,11 @@ export class WindowsJobs {
     { started: string; order: number; promise: Promise<{ started: string; adopted: boolean } | undefined> }
   >();
   private nextOrder = 1;
+  private registryVersion = 0;
+
+  version(): number {
+    return this.registryVersion;
+  }
 
   /** Whether `pid` with `started` has completed descendant adoption. */
   isAdopted(pid: number, started: string): boolean {
@@ -511,12 +516,14 @@ export class WindowsJobs {
       return existing?.started === birth ? { started: birth, adopted: existing.adopted } : undefined;
     }
     const order = this.nextOrder++;
+    this.registryVersion += 1;
     const job = createdJob;
     const jobTitle = name;
     const leaderBirth = birth;
     const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
     if (targets && targets.length === 0) {
       this.jobs.delete(pid);
+      this.registryVersion += 1;
       this.jobs.set(pid, {
         handle: job,
         started: leaderBirth,
@@ -537,7 +544,8 @@ export class WindowsJobs {
         );
         const adopted = status === "adopted";
         if (!this.jobs.has(pid)) {
-          this.jobs.set(pid, {
+          this.registryVersion += 1;
+      this.jobs.set(pid, {
             handle: job,
             started: leaderBirth,
             adopted,
@@ -580,6 +588,7 @@ export class WindowsJobs {
     try {
       const job = system().openJob(JOB_ACCESS, 0, jobName(pid, started));
       if (!job) return false;
+      this.registryVersion += 1;
       this.jobs.set(pid, {
         handle: job,
         started,
@@ -646,7 +655,7 @@ export class WindowsJobs {
 
   /** The birth of the program the app made lead the job kept under `pid`. */
   started(pid: number): string | undefined {
-    return this.jobs.get(pid)?.started;
+    return this.jobs.get(pid)?.started ?? this.pending.get(pid)?.started;
   }
 
   exists(pid: number): boolean {
@@ -667,18 +676,17 @@ export const windowsJobs = new WindowsJobs();
 export async function readWindowsProcesses(
   jobs: WindowsJobs = windowsJobs,
 ): Promise<ProcessReading[] | null> {
+  const versionBefore = jobs.version();
   const result = await windowsFfiWorker.readTableWithJobs(jobs.activeSpecs());
   if (!result) return null;
   jobs.releaseEnded(result.endedLeaders);
-  const groups = new Map(result.groups);
+  if (jobs.version() !== versionBefore) return null;
+  const groups = groupsFromJobs(new Map(result.lists));
   for (const row of result.rows) {
-    const entry = groups.get(row.pid);
-    if (!entry || jobs.started(entry.leader) !== entry.started) {
-      row.group = 0;
-      continue;
-    }
-    row.group = entry.leader;
-    row.groupStarted = entry.started;
+    const group = groups.get(row.pid) ?? 0;
+    row.group = group;
+    const started = group ? jobs.started(group) : undefined;
+    if (started) row.groupStarted = started;
   }
   return result.rows;
 }

@@ -264,7 +264,6 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
   const leaderAlive = leaderRow && leaderRow.started === leaderStarted;
   const byPid = new Map(rawRows.map((row) => [row.pid, row]));
   const children = new Map();
-  let ambiguous = false;
   for (const row of rawRows) {
     if (row.parent <= 0) continue;
     if (row.parent === leader) {
@@ -274,12 +273,7 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
       if (!validDirect) continue;
     } else {
       const parentRow = byPid.get(row.parent);
-      if (!parentRow || parentRow.pid === row.pid || parentRow.created > row.created) {
-        if (!leaderAlive && row.created >= leaderBirth && row.created <= assignedAt) {
-          ambiguous = true;
-        }
-        continue;
-      }
+      if (!parentRow || parentRow.pid === row.pid || parentRow.created > row.created) continue;
     }
     const list = children.get(row.parent);
     if (list) list.push(row);
@@ -295,7 +289,7 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
     const next = children.get(row.pid);
     if (next) pending.push(...next);
   }
-  return { descendants, ambiguous };
+  return descendants;
 }
 
 function verifyDeparture(pid, expectedStarted, allowTableScan) {
@@ -318,16 +312,13 @@ function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapsho
     if (!job) return "unreadable";
     try {
       let targets = snapshot;
-      let ambiguous = false;
       if (!targets) {
         const rawRows = queryRawTable();
         if (!rawRows) return "unreadable";
-        const collected = collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime);
-        targets = collected.descendants;
-        ambiguous = collected.ambiguous;
+        targets = collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime);
       }
       const alreadyInJob = new Set(jobMembers(job) ?? []);
-      let failed = ambiguous;
+      let failed = false;
       const allowTableScan = snapshot === undefined;
       for (const target of targets) {
         if (alreadyInJob.has(target.pid)) continue;
@@ -366,14 +357,12 @@ function readTableWithJobs(activeJobs) {
   if (!raw) return null;
   const rows = normalizeTable(raw);
   if (!activeJobs || activeJobs.length === 0) {
-    return { rows, endedLeaders: [], checkedLeaders: [], groups: [] };
+    return { rows, endedLeaders: [], lists: [] };
   }
   const nativeApi = system();
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const endedLeaders = [];
-  const checkedLeaders = [];
-  const lists = new Map();
-  const startedByLeader = new Map();
+  const lists = [];
   for (const jobSpec of activeJobs) {
     const job = nativeApi.openJob(C.JOB_ACCESS, 0, jobSpec.jobName);
     if (!job) return null;
@@ -383,31 +372,20 @@ function readTableWithJobs(activeJobs) {
       if (pids.length === 0) {
         endedLeaders.push({ leader: jobSpec.leader, started: jobSpec.started });
       } else {
-        checkedLeaders.push({ leader: jobSpec.leader, started: jobSpec.started });
-        lists.set(jobSpec.leader, pids);
-        startedByLeader.set(jobSpec.leader, jobSpec.started);
+        for (const pid of pids) {
+          const row = byPid.get(pid);
+          if (!row || !row.started) continue;
+          const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
+          if (held === undefined) return null;
+          if (held !== row.started) continue;
+        }
+        lists.push([jobSpec.leader, pids]);
       }
     } finally {
       nativeApi.closeHandle(job);
     }
   }
-  const groups = new Map();
-  for (const [leader, pids] of lists) {
-    for (const pid of pids) {
-      const before = groups.get(pid);
-      if (!before || pids.length <= before.size) groups.set(pid, { leader, size: pids.length });
-    }
-  }
-  const verifiedGroups = [];
-  for (const [pid, { leader }] of groups) {
-    const row = byPid.get(pid);
-    if (!row || !row.started) continue;
-    const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
-    if (held === undefined) return null;
-    if (held !== row.started) continue;
-    verifiedGroups.push([pid, { leader, started: startedByLeader.get(leader) }]);
-  }
-  return { rows, endedLeaders, checkedLeaders, groups: verifiedGroups };
+  return { rows, endedLeaders, lists };
 }
 
 parentPort.on("message", (msg) => {
@@ -443,8 +421,7 @@ export type ActiveJobSpec = { leader: number; jobName: string; started: string }
 export type TableWithJobsResult = {
   rows: ProcessReading[];
   endedLeaders: Array<{ leader: number; started: string }>;
-  checkedLeaders: Array<{ leader: number; started: string }>;
-  groups: [number, { leader: number; started: string }][];
+  lists: Array<[number, number[]]>;
 };
 
 type WorkerRequestBody =

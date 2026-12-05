@@ -311,36 +311,43 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const { child, first } = start(
       `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
     );
+    const leaderExited = once(child, "exit").catch(() => undefined);
     const grandchild = Number(await first);
     expect(grandchild).toBeGreaterThan(0);
+    const grandchildBirth = (await readWindowsTable())?.find((row) => row.pid === grandchild)?.started;
     const leader = child.pid ?? 0;
     const restarted = new WindowsJobs();
     let started: string | undefined;
     try {
       started = await windowsJobs.lead(leader);
       expect(started).toMatch(/^win:\d+$/);
-      const leaderExited = once(child, "exit");
       child.stdin?.end();
       await leaderExited;
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
-      try {
-        process.kill(grandchild);
-      } catch {}
-      if (alive(leader)) {
-        const leaderExit = once(child, "exit").catch(() => undefined);
+      if (grandchildBirth) terminateWindowsRun(grandchild, grandchildBirth);
+      if (child.exitCode === null && child.signalCode === null) {
         try {
           child.kill();
         } catch {}
-        await leaderExit;
+        await Promise.race([leaderExited, new Promise((resolve) => setTimeout(resolve, 2_000))]);
       }
       await expect
         .poll(
-          () => (windowsJobs.members()?.has(leader) ?? false) || (restarted.members()?.has(leader) ?? false),
+          () => {
+            const firstMembers = windowsJobs.members();
+            const secondMembers = restarted.members();
+            return (
+              firstMembers !== null &&
+              secondMembers !== null &&
+              !firstMembers.has(leader) &&
+              !secondMembers.has(leader)
+            );
+          },
           { timeout: 10_000 },
         )
-        .toBe(false);
+        .toBe(true);
     }
     expect(new WindowsJobs().adopt(leader, started ?? "")).toBe(false);
   });
@@ -518,11 +525,8 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
       await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
     } finally {
-      if (alive(left.pid)) {
-        try {
-          process.kill(left.pid);
-        } catch {}
-      }
+      const leftRow = (await readWindowsTable())?.find((row) => row.pid === left.pid);
+      if (leftRow?.started) terminateWindowsRun(left.pid, leftRow.started);
     }
   });
 

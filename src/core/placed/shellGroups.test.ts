@@ -263,6 +263,10 @@ describe("a Claude crewmate's shell on Windows", () => {
           receivedRows = table;
           return started;
         },
+        leadOwn: async (_pid, started, table) => {
+          receivedRows = table;
+          return started ? { started, adopted: true } : undefined;
+        },
       },
     });
     expect(claimed).toBe(true);

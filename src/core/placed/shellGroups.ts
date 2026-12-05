@@ -123,7 +123,7 @@ export async function claimShellGroup(
       const result = await targetJobs.leadOwn(pid, row.started, rows);
       if (!result) return false;
       groups.add(pid, owner, result.started);
-      return result.adopted;
+      return true;
     }
     const started = await targetJobs.lead(pid, row.started, rows);
     if (!started) return false;
