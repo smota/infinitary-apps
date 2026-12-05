@@ -117,22 +117,35 @@ describe("ProjectFileRules minute-pass stalls", () => {
     recorder.start();
     cleanups.push(() => recorder.stop());
 
-    // Triggers a deliberate >50 ms stall and waits for the watchdog to post it,
-    // ensuring every stall from the preceding window has already arrived.
+    // Triggers a deliberate >50 ms stall in a named barrier function and waits
+    // for that specific barrier incident to arrive, returning its start timestamp
+    // so every stall from the preceding window is included by timestamp.
     const waitForWatchdogAck = async (): Promise<number> => {
-      const before = stalls.length;
-      const holdUntil = performance.now() + 80;
-      while (performance.now() < holdUntil) {
-        // deliberate busy wait
+      const seenBefore = stalls.length;
+      function watchdogAckBarrier() {
+        const holdUntil = performance.now() + 100;
+        while (performance.now() < holdUntil) {
+          // deliberate busy wait
+        }
       }
+      watchdogAckBarrier();
+      let ackLine: FreezeLine | undefined;
       await expect
-        .poll(() => stalls.length, { timeout: 5_000, interval: 20 })
-        .toBeGreaterThan(before);
-      return before;
+        .poll(
+          () => {
+            ackLine = stalls
+              .slice(seenBefore)
+              .find((line) => line.frames.some((frame) => frame.name === "watchdogAckBarrier"));
+            return ackLine !== undefined;
+          },
+          { timeout: 5_000, interval: 20 },
+        )
+        .toBe(true);
+      return Date.parse(ackLine?.at ?? "");
     };
 
     // Control stall proves FreezeRecorder is live and captures >= 50 ms blocks.
-    await waitForWatchdogAck();
+    const afterControlAt = await waitForWatchdogAck();
 
     // Pass 1 (startup): adopts rules from all 8 repos sequentially.
     reader.tick();
@@ -144,16 +157,20 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
     // Pass 2 (steady-state minute pass): 0 git spawns across all 8 repos.
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
-    const pass2Start = stalls.length;
+    const pass2StartAt = Math.max(afterControlAt + 1, Date.now());
     headCalls = 0;
     maxConcurrentHeads = 0;
     reader.tick();
     await expect.poll(() => headCalls, { timeout: 15_000, interval: 25 }).toBe(8);
-    const pass2End = await waitForWatchdogAck();
+    const pass2AckAt = await waitForWatchdogAck();
     expect(spawnSpy).not.toHaveBeenCalled();
     expect(maxConcurrentHeads).toBe(1);
     if (process.env.INFINITARY_PERF_BUDGETS === "1") {
-      expect(stalls.slice(pass2Start, pass2End)).toEqual([]);
+      const pass2Stalls = stalls.filter((line) => {
+        const at = Date.parse(line.at);
+        return at >= pass2StartAt && at < pass2AckAt;
+      });
+      expect(pass2Stalls).toEqual([]);
     }
 
     // Pass 3 (changed-head + forced-fallback): 1 changed remote/local, 2 local-ahead.
@@ -165,7 +182,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     repo1.sha = await commitRule(repo1.path, 1, 60, "Local ahead 1.");
     repo2.sha = await commitRule(repo2.path, 2, 60, "Local ahead 2.");
 
-    const pass3Start = stalls.length;
+    const pass3StartAt = Math.max(pass2AckAt + 1, Date.now());
     headCalls = 0;
     maxConcurrentHeads = 0;
     reader.tick();
@@ -181,10 +198,14 @@ describe("ProjectFileRules minute-pass stalls", () => {
         { timeout: 15_000, interval: 25 },
       )
       .toBe(true);
-    const pass3End = await waitForWatchdogAck();
+    const pass3AckAt = await waitForWatchdogAck();
     expect(maxConcurrentHeads).toBe(1);
     if (process.env.INFINITARY_PERF_BUDGETS === "1") {
-      expect(stalls.slice(pass3Start, pass3End)).toEqual([]);
+      const pass3Stalls = stalls.filter((line) => {
+        const at = Date.parse(line.at);
+        return at >= pass3StartAt && at < pass3AckAt;
+      });
+      expect(pass3Stalls).toEqual([]);
     }
   });
 });

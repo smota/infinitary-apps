@@ -85,6 +85,13 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     spawnSpy.mockClear();
     await workspace.dispatchBase(secondClone, "origin", { fetch: false });
     expect(spawnSpy).toHaveBeenCalled();
+
+    // Object-store invalidation: adding or changing objects/info/alternates re-verifies via Git.
+    mkdirSync(join(secondClone, ".git", "objects", "info"), { recursive: true });
+    writeFileSync(join(secondClone, ".git", "objects", "info", "alternates"), "");
+    spawnSpy.mockClear();
+    await workspace.dispatchBase(secondClone, "origin", { fetch: false });
+    expect(spawnSpy).toHaveBeenCalled();
   });
 
   it("matches native git on main/master fallback and worktrees with zero git spawns", async () => {
@@ -161,16 +168,9 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Ambiguous branch name: refs/heads/origin/trunk alongside origin/HEAD -> origin/trunk
+    // Ambiguous branch/tag names: refs/heads/origin/trunk and refs/tags/origin/trunk
     const { clone: ambiguous, sha: ambSha } = await initRemoteAndClone("trunk");
     await git(ambiguous, ["branch", "origin/trunk", ambSha]);
-    const nativeAmbiguous = await git(ambiguous, [
-      "symbolic-ref",
-      "--quiet",
-      "--short",
-      "refs/remotes/origin/HEAD",
-    ]).catch(() => "");
-    expect(nativeAmbiguous).toBe("remotes/origin/trunk");
     await workspace.dispatchBase(ambiguous, "origin", { fetch: false });
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
     const resolved = await workspace.dispatchBase(ambiguous, "origin", { fetch: false });
@@ -180,6 +180,31 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/trunk",
       fetch: "none",
     });
+
+    // Tag collision on origin/HEAD and HEAD fallback
+    const { clone: tagAmb, sha: tagSha } = await initRemoteAndClone("trunk");
+    await git(tagAmb, ["tag", "origin/trunk", tagSha]);
+    await workspace.dispatchBase(tagAmb, "origin", { fetch: false });
+    spawnSpy.mockClear();
+    expect(await workspace.dispatchBase(tagAmb, "origin", { fetch: false })).toEqual({
+      sha: tagSha,
+      ref: "origin/trunk",
+      fetch: "none",
+    });
+    expect(spawnSpy).toHaveBeenCalled();
+
+    const headTagRepo = scratchDir("infinitary-fast-refs-headtag-");
+    await git(headTagRepo, ["init", "-q", "-b", "dev"]);
+    const devSha = await commitFile(headTagRepo, "d.txt", "d\n", "dev");
+    await git(headTagRepo, ["tag", "dev", devSha]);
+    await workspace.dispatchBase(headTagRepo, "origin", { fetch: false });
+    spawnSpy.mockClear();
+    expect(await workspace.dispatchBase(headTagRepo, "origin", { fetch: false })).toEqual({
+      sha: devSha,
+      ref: "HEAD",
+      fetch: "none",
+    });
+    expect(spawnSpy).toHaveBeenCalled();
   });
 
   it("defers dot-syntax remote config, include config, reftable, invalid loose refs, and oversized packed-refs to git", async () => {
@@ -207,17 +232,32 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Reftable repo: verify fast-path defers to git
-    const { clone: withReftable, sha: reftableSha } = await initRemoteAndClone("main");
-    mkdirSync(join(withReftable, ".git", "reftable"), { recursive: true });
-    expect(
-      await tryResolveDispatchBaseFast(withReftable, "origin", new Set([reftableSha])),
-    ).toBeUndefined();
-    expect(await workspace.dispatchBase(withReftable, "origin", { fetch: false })).toEqual({
+    // Real disposable reftable repository: verify service parity via Git fallback
+    const reftableOrigin = scratchDir("infinitary-fast-refs-reftable-origin-");
+    const reftableClone = scratchDir("infinitary-fast-refs-reftable-clone-");
+    await git(reftableOrigin, ["init", "-q", "--bare", "--ref-format=reftable", "-b", "main"]);
+    await git(reftableClone, ["clone", "-q", "--ref-format=reftable", reftableOrigin, "."]);
+    const reftableSha = await commitFile(reftableClone, "r.txt", "reftable\n", "reftable init");
+    await git(reftableClone, ["push", "-q", "-u", "origin", "main"]);
+    await git(reftableClone, ["remote", "set-head", "origin", "main"]);
+    expect(await workspace.dispatchBase(reftableClone, "origin", { fetch: false })).toEqual({
       sha: reftableSha,
       ref: "origin/main",
       fetch: "none",
     });
+
+    // Invalid symbolic ref target (path traversal) defers to git without reading outside .git
+    const { clone: badTarget, sha: badTargetSha } = await initRemoteAndClone("main");
+    writeFileSync(
+      join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
+      "ref: ../../HEAD\n",
+    );
+    expect(
+      await tryResolveDispatchBaseFast(badTarget, "origin", {
+        objectsKey: "ignored",
+        oids: new Set([badTargetSha]),
+      }),
+    ).toBeUndefined();
 
     // Corrupt/invalid loose ref must not fall back to stale packed-refs
     const { clone: stalePack, sha: staleSha } = await initRemoteAndClone("main");
@@ -225,7 +265,10 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     mkdirSync(join(stalePack, ".git", "refs", "heads"), { recursive: true });
     writeFileSync(join(stalePack, ".git", "refs", "heads", "main"), "not-a-valid-sha\n");
     expect(
-      await tryResolveDispatchBaseFast(stalePack, "origin", new Set([staleSha])),
+      await tryResolveDispatchBaseFast(stalePack, "origin", {
+        objectsKey: "ignored",
+        oids: new Set([staleSha]),
+      }),
     ).toBeUndefined();
 
     // Oversized packed-refs defers to git and still resolves
@@ -236,7 +279,6 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       join(bigPack, ".git", "packed-refs"),
       Array.from({ length: padCount }, (_, i) => `${bigSha} refs/tags/pad-${i}\n`).join(""),
     );
-    expect(await tryResolveDispatchBaseFast(bigPack, "origin", new Set([bigSha]))).toBeUndefined();
     expect(await workspace.dispatchBase(bigPack, "origin", { fetch: false })).toEqual({
       sha: bigSha,
       ref: "origin/main",

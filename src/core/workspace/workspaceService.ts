@@ -18,7 +18,11 @@ import { hostEnv } from "../hostEnv";
 import type { AppPaths } from "../paths";
 import { projectFolderChanges } from "../projectFiles/readFolder";
 import { atUtilityQos } from "../utilityQos";
-import { tryResolveDispatchBaseFast } from "./asyncGitRefs";
+import {
+  readRepoObjectStoreKey,
+  tryResolveDispatchBaseFast,
+  type VerifiedObjectStore,
+} from "./asyncGitRefs";
 import {
   defaultBranchName,
   isAncestor,
@@ -288,8 +292,8 @@ export class WorkspaceService {
   private readonly pool: WorktreePool | null;
   /** Serialize refreshes targeting the same main checkout. */
   private readonly refreshQueues = new Map<string, Promise<unknown>>();
-  /** Per-repository commit OIDs already verified via Git `^{commit}`. */
-  private readonly verifiedCommits = new Map<string, Set<string>>();
+  /** Per-repository commit OIDs already verified via Git `^{commit}`, keyed with their object-store fingerprint. */
+  private readonly verifiedCommits = new Map<string, { objectsKey: string; oids: Set<string> }>();
   /** One fetch from `origin` at a time per repository (`fetchDefaultBranch`). */
   private readonly fetchQueues = new Map<string, Promise<unknown>>();
 
@@ -801,26 +805,27 @@ export class WorkspaceService {
   async dispatchBase(
     repo: string,
     remoteName = "origin",
-    { fetch: fetchFirst = true }: { fetch?: boolean } = {},
+    { fetch: fetchFirst = true, signal }: { fetch?: boolean; signal?: AbortSignal } = {},
   ): Promise<DispatchBase> {
     if (!fetchFirst) {
-      const fast = await tryResolveDispatchBaseFast(
-        repo,
-        remoteName,
-        this.verifiedCommits.get(repo) ?? new Set(),
-      );
+      const entry = this.verifiedCommits.get(repo);
+      const verified: VerifiedObjectStore = entry ?? { objectsKey: "", oids: new Set() };
+      const fast = await tryResolveDispatchBaseFast(repo, remoteName, verified);
       if (fast) return fast;
     }
-    const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst);
-    if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
-    let known = this.verifiedCommits.get(repo);
-    if (!known) {
-      known = new Set<string>();
-      this.verifiedCommits.set(repo, known);
-    } else if (known.size >= 20) {
-      known.clear();
+    const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst, signal);
+    const objectsKey = await readRepoObjectStoreKey(repo);
+    if (objectsKey) {
+      if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
+      let known = this.verifiedCommits.get(repo);
+      if (!known || known.objectsKey !== objectsKey) {
+        known = { objectsKey, oids: new Set<string>() };
+        this.verifiedCommits.set(repo, known);
+      } else if (known.oids.size >= 20) {
+        known.oids.clear();
+      }
+      known.oids.add(result.sha.toLowerCase());
     }
-    known.add(result.sha.toLowerCase());
     return result;
   }
 
@@ -828,14 +833,15 @@ export class WorkspaceService {
     repo: string,
     remoteName: string,
     fetchFirst: boolean,
+    signal?: AbortSignal,
   ): Promise<DispatchBase> {
-    const remotes = await git(repo, ["remote"]).catch(() => "");
+    const remotes = await git(repo, ["remote"], { signal }).catch(() => "");
     if (!remotes.split("\n").some((remote) => remote.trim() === remoteName)) {
       const name = await defaultBranchName(repo);
       const sha = await resolveCommit(repo, `refs/heads/${name}`);
       if (sha) return { sha, ref: name, fetch: "none" };
       return {
-        sha: await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"]),
+        sha: await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], { signal }),
         ref: "HEAD",
         fetch: "none",
       };

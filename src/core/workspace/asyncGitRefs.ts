@@ -7,24 +7,35 @@ const REMOTE_SECTION_PATTERN = /^\s*\[remote\s+"([^"]+)"\]/gim;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
+const REF_TARGET_PATTERN = /^refs\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const MAX_SYMREF_DEPTH = 5;
 /** Bound packed-refs parsing so large files defer to Git off the fast path. */
 export const MAX_PACKED_REFS_BYTES = 256 * 1024;
+
+export type VerifiedObjectStore = {
+  objectsKey: string;
+  oids: ReadonlySet<string>;
+};
 
 /**
  * Resolve `dispatchBase(repo, remoteName, { fetch: false })` from `.git`
  * files using async `fs.promises` without spawning `git`, returning
  * `undefined` whenever `git` is needed (missing/uncertain remote config,
  * reftable, includes, ambiguous short branch names, unverified commit OIDs,
- * local != remote, large packed-refs, or unreadable refs).
+ * changed object stores, local != remote, large packed-refs, or unreadable refs).
  */
 export async function tryResolveDispatchBaseFast(
   repo: string,
   remoteName: string,
-  verifiedCommits?: ReadonlySet<string>,
+  verifiedStore?: VerifiedObjectStore,
 ): Promise<DispatchBase | undefined> {
   const layout = await readGitLayout(repo);
   if (!layout) return undefined;
+
+  if (verifiedStore) {
+    const objectsKey = await readObjectStoreKey(layout.commonDir);
+    if (!objectsKey || objectsKey !== verifiedStore.objectsKey) return undefined;
+  }
 
   const config = await readTextStrict(join(layout.commonDir, "config"));
   if (config === null || config === undefined) return undefined;
@@ -53,14 +64,33 @@ export async function tryResolveDispatchBaseFast(
   // When local === remote (or local is absent), localAhead is false without
   // checking pushurl or running `git merge-base --is-ancestor`.
   if (remote !== null && (local === null || local === remote)) {
-    if (verifiedCommits && !verifiedCommits.has(remote)) return undefined;
+    if (verifiedStore && !verifiedStore.oids.has(remote)) return undefined;
     return { sha: remote, ref: `${remoteName}/${name}`, fetch: "none" };
   }
   if (remote === null && local !== null) {
-    if (verifiedCommits && !verifiedCommits.has(local)) return undefined;
+    if (verifiedStore && !verifiedStore.oids.has(local)) return undefined;
     return { sha: local, ref: name, fetch: "none" };
   }
   return undefined;
+}
+
+/**
+ * Fingerprint `commonDir/objects` and `objects/info/alternates` so replacing
+ * a checkout or removing an alternate object store invalidates cached OIDs.
+ */
+export async function readRepoObjectStoreKey(repo: string): Promise<string | undefined> {
+  const layout = await readGitLayout(repo);
+  return layout ? readObjectStoreKey(layout.commonDir) : undefined;
+}
+
+async function readObjectStoreKey(commonDir: string): Promise<string | undefined> {
+  const objectsDir = join(commonDir, "objects");
+  const info = await stat(objectsDir).catch(() => null);
+  if (!info?.isDirectory()) return undefined;
+  const alternates = await readTextStrict(join(objectsDir, "info", "alternates"));
+  if (alternates === undefined) return undefined;
+  const alternatesTag = alternates === null ? "0" : `1:${alternates}`;
+  return `${info.dev}:${info.ino}:${info.ctimeMs}:${alternatesTag}`;
 }
 
 type GitLayout = { gitDir: string; commonDir: string };
@@ -100,8 +130,15 @@ function parseRemoteNames(config: string): Set<string> | undefined {
   return names;
 }
 
+function isValidRefTarget(target: string): boolean {
+  if (!REF_TARGET_PATTERN.test(target) || target.includes("..") || target.endsWith(".lock")) {
+    return false;
+  }
+  return target.split("/").every((segment) => segment !== "." && segment !== "..");
+}
+
 type RefReader = {
-  /** Returns target ref path, `null` if non-symbolic/missing, or `undefined` if unreadable/cyclic. */
+  /** Returns target ref path, `null` if non-symbolic/missing, or `undefined` if unreadable/cyclic/invalid. */
   resolveSymbolicRef(refPath: string): Promise<string | null | undefined>;
   /** Returns OID, `null` if absent, or `undefined` if unreadable/invalid/bounded out. */
   resolveCommitRef(refPath: string): Promise<string | null | undefined>;
@@ -131,7 +168,7 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
     const trimmed = content.trim();
     if (!trimmed.startsWith("ref:")) return null;
     const target = trimmed.slice(4).trim();
-    if (!target) return undefined;
+    if (!isValidRefTarget(target)) return undefined;
     // Follow chained symbolic refs as `git symbolic-ref` does.
     const next = await resolveSymbolicRef(target, depth + 1);
     if (next === undefined) return undefined;
@@ -150,7 +187,7 @@ function createRefReader(gitDir: string, commonDir: string): RefReader {
       const trimmed = content.trim();
       if (trimmed.startsWith("ref:")) {
         const target = trimmed.slice(4).trim();
-        return target ? resolveCommitRef(target, depth + 1) : undefined;
+        return isValidRefTarget(target) ? resolveCommitRef(target, depth + 1) : undefined;
       }
       return SHA_PATTERN.test(trimmed) ? trimmed.toLowerCase() : undefined;
     }
@@ -205,9 +242,12 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
     if (!originHead.startsWith("refs/remotes/origin/")) return undefined;
     const branch = originHead.slice("refs/remotes/origin/".length);
     if (!SIMPLE_BRANCH_PATTERN.test(branch)) return undefined;
-    // If `refs/heads/origin/<branch>` also exists, Git's `--short` ref disambiguation differs.
-    const ambiguous = await refs.resolveCommitRef(`refs/heads/origin/${branch}`);
-    if (ambiguous !== null) return undefined;
+    // Defer to Git if any colliding branch or tag shares `origin/<branch>`.
+    const [headCollision, tagCollision] = await Promise.all([
+      refs.resolveCommitRef(`refs/heads/origin/${branch}`),
+      refs.resolveCommitRef(`refs/tags/origin/${branch}`),
+    ]);
+    if (headCollision !== null || tagCollision !== null) return undefined;
     return branch;
   }
   for (const name of ["main", "master"]) {
@@ -224,6 +264,8 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
     if (!headTarget.startsWith("refs/heads/")) return undefined;
     const branch = headTarget.slice("refs/heads/".length);
     if (!SIMPLE_BRANCH_PATTERN.test(branch)) return undefined;
+    const tagCollision = await refs.resolveCommitRef(`refs/tags/${branch}`);
+    if (tagCollision !== null) return undefined;
     return branch;
   }
   return "main";

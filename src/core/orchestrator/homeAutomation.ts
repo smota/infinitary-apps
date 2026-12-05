@@ -67,7 +67,7 @@ export function startHomeAutomation({
     "list" | "get" | "projectOf" | "fileSettings" | "applyFileSettings" | "waitFileSettings"
   >;
   /** A repository folder's default-branch commit, fetched first when asked. */
-  defaultBranchHead: (repoDir: string, fetch: boolean) => Promise<string>;
+  defaultBranchHead: (repoDir: string, fetch: boolean, signal?: AbortSignal) => Promise<string>;
 }) {
   const scheduleStore = new ScheduleStore(db);
   // A reader over the usage ledger, whose one writer is `homeUsage`'s store.

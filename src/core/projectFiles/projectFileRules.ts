@@ -46,7 +46,7 @@ export type ProjectFileRulesOptions = {
    * The default branch's commit in a repository's folder; `fetch` first
    * brings it up to date with where the project lives, as before a run.
    */
-  head: (repoDir: string, fetch: boolean) => Promise<string>;
+  head: (repoDir: string, fetch: boolean, signal?: AbortSignal) => Promise<string>;
   /** The commits merges the captain clicked landed on the repository's default branch, as receipts name them. */
   captainMerges: (repoId: string) => readonly string[];
   /** Wakes the first mate (the faults wake, once per commit). */
@@ -159,15 +159,15 @@ export class ProjectFileRules {
         const repoId = next.value;
         this.staggerPending.delete(repoId);
         if (!this.options.repositories().some((repo) => repo.id === repoId)) continue;
-        // Bound how long one stalled repository can hold the background queue.
-        let stepTimeout: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          this.read(repoId, { fetch: false }),
-          new Promise<void>((resolve) => {
-            stepTimeout = setTimeout(resolve, STAGGER_STEP_TIMEOUT_MS);
-          }),
-        ]);
-        if (stepTimeout !== undefined) clearTimeout(stepTimeout);
+        // Abort and settle timed-out background work before advancing so slow
+        // checkouts cannot resume and overlap with later repositories.
+        const controller = new AbortController();
+        const stepTimeout = setTimeout(() => controller.abort(), STAGGER_STEP_TIMEOUT_MS);
+        try {
+          await this.read(repoId, { fetch: false, signal: controller.signal });
+        } finally {
+          clearTimeout(stepTimeout);
+        }
         if (generation !== this.staggerGeneration || this.staggerPending.size === 0) break;
         const delayMs = Math.min(
           50,
@@ -258,7 +258,7 @@ export class ProjectFileRules {
    * read after it, which every asker meanwhile shares: the running read may
    * have started before what the asker needs, such as a fetch or a click.
    */
-  read(repoId: string, ask: { fetch: boolean }): Promise<void> {
+  read(repoId: string, ask: { fetch: boolean; signal?: AbortSignal }): Promise<void> {
     this.staggerPending.delete(repoId);
     const reading = this.readingOf(repoId);
     if (reading.running) {
@@ -276,7 +276,7 @@ export class ProjectFileRules {
       reading.again = again;
       return again.done;
     }
-    const run = this.readOnce(repoId, reading, ask.fetch)
+    const run = this.readOnce(repoId, reading, ask.fetch, ask.signal)
       .catch(() => {
         // An unreadable folder or default branch changes nothing; the rules
         // keep what they last applied, and a due rule runs it.
@@ -298,10 +298,16 @@ export class ProjectFileRules {
     return reading;
   }
 
-  private async readOnce(repoId: string, reading: Reading, fetch: boolean): Promise<void> {
+  private async readOnce(
+    repoId: string,
+    reading: Reading,
+    fetch: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const repo = this.options.repositories().find((each) => each.id === repoId);
-    if (!repo) return;
-    const head = await this.options.head(repo.path, fetch);
+    if (!repo || signal?.aborted) return;
+    const head = await this.options.head(repo.path, fetch, signal);
+    if (signal?.aborted) return;
     if (head === reading.head && reading.pending.size === 0 && !reading.settingsPending) {
       this.followProject(repoId);
       return;

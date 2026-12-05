@@ -1113,8 +1113,8 @@ export async function createServices(
     integrationInbox,
     runbooks,
     repos,
-    defaultBranchHead: async (repoDir, fetch) =>
-      (await workspace.dispatchBase(repoDir, "origin", { fetch })).sha,
+    defaultBranchHead: async (repoDir, fetch, signal) =>
+      (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha,
   });
   const decisionUses = { db, tasks, models: decisions, settings, ticker };
   const corrections = startCorrections({
