@@ -59,7 +59,7 @@ async function makeRepo(index: number, packed: boolean) {
 }
 
 describe("ProjectFileRules minute-pass stalls", () => {
-  it("serializes minute passes across 8 repositories with zero git spawns in steady state and zero stalls on a quiet host", async () => {
+  it("serializes minute passes across 8 repositories with zero git spawns on POSIX steady state, Windows worker launches, and zero stalls on a quiet host", async () => {
     const repos = await Promise.all(
       Array.from({ length: 8 }, (_, index) => makeRepo(index, index % 2 === 1)),
     );
@@ -184,16 +184,25 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(headCalls).toBe(8);
     expect(maxConcurrentHeads).toBe(1);
 
-    // Pass 2 (steady-state minute pass): 0 git spawns across all 8 repos.
+    // Pass 2 (steady-state minute pass): 0 git spawns on POSIX; Windows worker launches off the main thread.
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
+    const pass2Launches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      pass2Launches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
     const pass2Open = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     headCalls = 0;
     maxConcurrentHeads = 0;
     reader.tick();
     await expect.poll(() => headCalls, { timeout: 15_000, interval: 25 }).toBe(8);
     const pass2Close = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
+    gitProcess.setGitProcessLaunchObserver(undefined);
     if (typeof process.getuid === "function") {
       expect(spawnSpy).not.toHaveBeenCalled();
+    } else {
+      expect(pass2Launches.length).toBeGreaterThan(0);
+      expect(pass2Launches.every((launch) => launch.inWorker === true)).toBe(true);
     }
     expect(maxConcurrentHeads).toBe(1);
     if (pass2Open && pass2Close) {
@@ -854,64 +863,181 @@ describe("ProjectFileRules minute-pass stalls", () => {
     }
   });
 
-  it("cancels queued and in-flight background worker Git launches while preserving abort causes", async () => {
-    const repo = await makeRepo(20, false);
-    const queuedAbort = new AbortController();
-    const queuedReason = new Error("queued-cancel");
-    const observed: Array<{ inWorker: boolean | undefined }> = [];
-    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
-      observed.push({ inWorker });
-    });
-    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+  it.runIf(process.platform === "win32")(
+    "paces queued worker spawns, cancels queued and in-flight worker launches, and preserves the subprocess error contract across failure and replacement",
+    async () => {
+      const repo = await makeRepo(20, false);
+      const observed: Array<{
+        args: readonly string[];
+        inWorker: boolean | undefined;
+        at: number;
+      }> = [];
+      gitProcess.setGitProcessLaunchObserver((args, _signal, at, inWorker) => {
+        observed.push({ args, inWorker, at });
+      });
+      cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
 
-    // Queued cancellation: abort immediately after `gate()` resolves and `postMessage` queues the run.
-    let releaseGate: (() => void) | undefined;
-    const gateEntered = new Promise<void>((resolve) => {
-      releaseGate = resolve;
-    });
-    const queuedPromise = gitProcess.withBackgroundGitGate(
-      async () => {
-        releaseGate?.();
-      },
-      () =>
-        gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
-          env: process.env,
-          maxBuffer: 1024 * 1024,
-          signal: queuedAbort.signal,
-        }),
-    );
-    await gateEntered;
-    // Yield one microtask so `runGitInWindowsWorker` posts `{ id, cancelFlag }` to the worker before aborting.
-    await Promise.resolve();
-    queuedAbort.abort(queuedReason);
-    await expect(queuedPromise).rejects.toMatchObject({ name: "AbortError", cause: queuedReason });
-    expect(observed).toHaveLength(0);
-
-    // In-flight cancellation: wait until worker reports spawn, then abort with a distinct cause.
-    const inFlightAbort = new AbortController();
-    const inFlightReason = new Error("inflight-cancel");
-    let onSpawned: (() => void) | undefined;
-    const spawned = new Promise<void>((resolve) => {
-      onSpawned = resolve;
-    });
-    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
-      observed.push({ inWorker });
-      onSpawned?.();
-    });
-    const inFlight = gitProcess.withBackgroundGitGate(
-      async () => {},
-      () =>
-        gitProcess.runGitProcess("git", ["-C", repo.path, "log", "--all"], {
-          env: process.env,
-          maxBuffer: 1024 * 1024,
-          signal: inFlightAbort.signal,
-        }),
-    );
-    await spawned;
-    inFlightAbort.abort(inFlightReason);
-    await expect(inFlight).rejects.toMatchObject({ name: "AbortError", cause: inFlightReason });
-    if (process.platform === "win32") {
+      // 1. Worker-side pacing: submit 3 concurrent requests with an empty host gate; the worker
+      // itself spaces actual spawns.
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          Promise.all([
+            gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+            gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+            gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+          ]),
+      );
+      expect(observed).toHaveLength(3);
       expect(observed.every((entry) => entry.inWorker === true)).toBe(true);
-    }
-  });
+      for (let i = 1; i < observed.length; i += 1) {
+        const current = observed[i];
+        const previous = observed[i - 1];
+        if (!current || !previous) throw new Error("Expected worker launch timestamps");
+        expect(current.at - previous.at).toBeGreaterThanOrEqual(35);
+      }
+
+      // 2. Queued cancellation: hold the worker queue with a first request while a second queues
+      // behind the worker's pacing slot, then abort the queued request before it spawns.
+      observed.length = 0;
+      const queuedAbort = new AbortController();
+      const queuedReason = new Error("queued-cancel");
+      const firstRun = gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
+      let releaseQueuedGate: (() => void) | undefined;
+      const queuedGateEntered = new Promise<void>((resolve) => {
+        releaseQueuedGate = resolve;
+      });
+      const secondQueued = gitProcess.withBackgroundGitGate(
+        async () => {
+          releaseQueuedGate?.();
+        },
+        () =>
+          gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "--short", "HEAD"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+            signal: queuedAbort.signal,
+          }),
+      );
+      await queuedGateEntered;
+      await Promise.resolve();
+      const secondAssertion = expect(secondQueued).rejects.toMatchObject({
+        name: "AbortError",
+        cause: queuedReason,
+      });
+      queuedAbort.abort(queuedReason);
+      await firstRun;
+      await secondAssertion;
+      expect(observed).toHaveLength(1);
+      expect(observed[0]?.args.includes("--short")).toBe(false);
+
+      // 3. In-flight cancellation: launch a real long-running child in the worker, wait for its
+      // spawn observation, abort it, and verify it stops immediately with killed: true and cause.
+      observed.length = 0;
+      const inFlightAbort = new AbortController();
+      const inFlightReason = new Error("inflight-cancel");
+      let onSpawned: (() => void) | undefined;
+      const spawned = new Promise<void>((resolve) => {
+        onSpawned = resolve;
+      });
+      gitProcess.setGitProcessLaunchObserver((args, _signal, at, inWorker) => {
+        observed.push({ args, inWorker, at });
+        onSpawned?.();
+      });
+      const startedAt = Date.now();
+      const inFlight = gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          gitProcess.runGitProcess(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+            signal: inFlightAbort.signal,
+          }),
+      );
+      await spawned;
+      inFlightAbort.abort(inFlightReason);
+      await expect(inFlight).rejects.toMatchObject({
+        name: "AbortError",
+        cause: inFlightReason,
+        killed: true,
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2000);
+
+      // 4. Error-contract parity & worker isolation/replacement:
+      // nonzero exit, ENOENT spawn error with errno, RangeError overflow, and recovery after exit.
+      await expect(
+        gitProcess.withBackgroundGitGate(
+          async () => {},
+          () =>
+            gitProcess.runGitProcess(
+              "git",
+              ["-C", repo.path, "rev-parse", "--verify", "missing-ref"],
+              {
+                env: process.env,
+                maxBuffer: 1024 * 1024,
+              },
+            ),
+        ),
+      ).rejects.toMatchObject({ code: 128, killed: false, signal: null });
+
+      let spawnErr: unknown;
+      try {
+        await gitProcess.withBackgroundGitGate(
+          async () => {},
+          () =>
+            gitProcess.runGitProcess("nonexistent-git-binary-xyz", ["--version"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+        );
+      } catch (caught) {
+        spawnErr = caught;
+      }
+      expect(spawnErr).toMatchObject({ code: "ENOENT", killed: false, signal: null });
+      expect(typeof (spawnErr as NodeJS.ErrnoException).errno).toBe("number");
+
+      let overflowErr: unknown;
+      try {
+        await gitProcess.withBackgroundGitGate(
+          async () => {},
+          () =>
+            gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+              env: process.env,
+              maxBuffer: 4,
+            }),
+        );
+      } catch (caught) {
+        overflowErr = caught;
+      }
+      expect(overflowErr).toBeInstanceOf(RangeError);
+      expect(overflowErr).toMatchObject({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+
+      // Terminate the worker and verify a replacement worker handles subsequent calls cleanly.
+      await gitProcess.terminateGitWorkerForTest();
+      const headAfterReplace = await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
+      expect(headAfterReplace.trim()).toBe(repo.sha);
+    },
+  );
 });

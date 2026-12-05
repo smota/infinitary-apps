@@ -66,6 +66,13 @@ export async function tryResolveDispatchBaseFast(
   if (!remotes?.has(remoteName)) return undefined;
 
   const refs = createRefReader(layout.gitDir, layout.commonDir, signal);
+  const headRaw = await readTextStrict(join(layout.gitDir, "HEAD"), signal);
+  const headTrimmed = headRaw?.trim() ?? "";
+  const validHead =
+    (headTrimmed.startsWith("ref: ") && isValidRefTarget(headTrimmed.slice(5).trim())) ||
+    SHA_PATTERN.test(headTrimmed);
+  if (!validHead || signal?.aborted) return undefined;
+
   const name = await resolveDefaultBranchName(refs);
   if (name === undefined || signal?.aborted) return undefined;
 

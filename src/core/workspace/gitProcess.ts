@@ -85,69 +85,39 @@ export async function runGitProcess(
       reject(Object.assign(abortError(signal), { cmd, stdout: "", stderr: "" }));
       return;
     }
-    launchObserver?.(args, signal, Date.now(), false);
-    const child = spawn(file, args, { env: options.env, detached: ownGroup });
-    const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
-    const bytes = { stdout: 0, stderr: 0 };
-    let failure: Error | undefined;
-    let killed = false;
-    let settled = false;
-    const stop = (why?: Error): void => {
-      if (killed || child.exitCode !== null || child.signalCode !== null) return;
-      killed = true;
-      failure ??= why;
-      // Its helpers hold these pipes too: the run ends when git does.
-      child.stdout.destroy();
-      child.stderr.destroy();
-      try {
-        if (ownGroup && child.pid !== undefined) process.kill(-child.pid, "SIGTERM");
-        else child.kill("SIGTERM");
-      } catch {
-        child.kill("SIGTERM");
-      }
-    };
-    const timer = timeoutMs ? setTimeout(() => stop(), timeoutMs) : undefined;
-    const onAbort = () => stop(signal ? abortError(signal) : undefined);
+    let stopChild: (() => void) | undefined;
+    const onAbort = () => stopChild?.();
     signal?.addEventListener("abort", onAbort, { once: true });
-    const settle = (code: number | null, ended: NodeJS.Signals | null): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      const stdout = Buffer.concat(output.stdout).toString("utf8");
-      const stderr = Buffer.concat(output.stderr).toString("utf8");
-      if (!failure && code === 0 && ended === null) {
-        resolve(stdout);
-        return;
-      }
-      const error =
-        failure ??
-        Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), {
-          code,
-          killed,
-          signal: ended,
-        });
-      reject(Object.assign(error, { cmd, stdout, stderr }));
-    };
-    for (const stream of ["stdout", "stderr"] as const) {
-      child[stream].on("data", (chunk: Buffer) => {
-        const room = maxBuffer - bytes[stream];
-        bytes[stream] += chunk.length;
-        output[stream].push(chunk.length > room ? chunk.subarray(0, Math.max(room, 0)) : chunk);
-        if (bytes[stream] > maxBuffer) {
-          const overflow = new RangeError(`${stream} maxBuffer length exceeded`);
-          failure ??= Object.assign(overflow, { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
-          stop();
+    stopChild = runDirectSubprocess(
+      {
+        spawn,
+        killGroup: (pid) => {
+          process.kill(-pid, "SIGTERM");
+        },
+        onLaunch: () => launchObserver?.(args, signal, Date.now(), false),
+      },
+      { file, args, env: options.env, maxBuffer, timeoutMs, ownGroup },
+      (reply) => {
+        signal?.removeEventListener("abort", onAbort);
+        if ("stdout" in reply) {
+          resolve(reply.stdout);
+          return;
         }
-      });
-    }
-    child.on("error", (caught) => {
-      failure ??= caught;
-      child.stdout.destroy();
-      child.stderr.destroy();
-      settle(null, null);
-    });
-    child.once("close", settle);
+        if (reply.error.aborted && signal) {
+          reject(
+            Object.assign(abortError(signal), {
+              cmd,
+              stdout: reply.error.stdout,
+              stderr: reply.error.stderr,
+              killed: reply.error.killed,
+              signal: reply.error.signal,
+            }),
+          );
+          return;
+        }
+        reject(buildSubprocessError(cmd, reply.error));
+      },
+    );
   });
 }
 
@@ -158,53 +128,184 @@ function abortError(signal: AbortSignal): Error {
   });
 }
 
-function buildSubprocessError(
-  cmd: string,
-  stdout: string,
-  stderr: string,
-  failure: { name?: string; code?: string | number | null; message: string } | undefined,
-  code: number | null,
-  killed: boolean,
-  ended: NodeJS.Signals | null,
-): Error {
-  const base = failure
-    ? failure.name === "RangeError"
-      ? Object.assign(new RangeError(failure.message), { code: failure.code })
-      : Object.assign(new Error(failure.message), {
-          ...(failure.name ? { name: failure.name } : {}),
-          ...(failure.code !== undefined ? { code: failure.code } : {}),
-        })
-    : Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), { code });
+type SubprocessErrorPayload = {
+  aborted?: boolean;
+  message: string;
+  name?: string;
+  code?: string | number | null;
+  errno?: number;
+  syscall?: string;
+  path?: string;
+  killed: boolean;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+};
+
+type SubprocessResult = { stdout: string } | { error: SubprocessErrorPayload };
+
+type SubprocessRunner = (
+  deps: {
+    spawn: typeof spawn;
+    killGroup: (pid: number) => void;
+    onLaunch: () => void;
+  },
+  req: {
+    file: string;
+    args: readonly string[];
+    env: NodeJS.ProcessEnv;
+    maxBuffer: number;
+    timeoutMs?: number;
+    ownGroup: boolean;
+  },
+  done: (result: SubprocessResult) => void,
+) => () => void;
+
+const SUBPROCESS_RUNNER_SOURCE = `(function(deps, req, done) {
+  var child;
+  try {
+    deps.onLaunch();
+    child = deps.spawn(req.file, req.args, { env: req.env, detached: req.ownGroup });
+  } catch (caught) {
+    done({
+      error: {
+        name: caught && caught.name,
+        code: caught && caught.code,
+        errno: caught && caught.errno,
+        syscall: caught && caught.syscall,
+        path: caught && caught.path,
+        message: (caught && caught.message) || String(caught),
+        killed: false,
+        signal: null,
+        stdout: "",
+        stderr: ""
+      }
+    });
+    return function() {};
+  }
+  var output = { stdout: [], stderr: [] };
+  var bytes = { stdout: 0, stderr: 0 };
+  var failure;
+  var killed = false;
+  var settled = false;
+  var aborted = false;
+  var stop = function(isAbort) {
+    if (killed || child.exitCode !== null || child.signalCode !== null) return;
+    killed = true;
+    if (isAbort) aborted = true;
+    child.stdout.destroy();
+    child.stderr.destroy();
+    try {
+      if (req.ownGroup && child.pid !== undefined) deps.killGroup(child.pid);
+      else child.kill("SIGTERM");
+    } catch (_) {
+      child.kill("SIGTERM");
+    }
+  };
+  var timer = req.timeoutMs ? setTimeout(function() { stop(false); }, req.timeoutMs) : undefined;
+  var settle = function(code, ended) {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    var stdout = Buffer.concat(output.stdout).toString("utf8");
+    var stderr = Buffer.concat(output.stderr).toString("utf8");
+    if (!aborted && !failure && code === 0 && ended === null) {
+      done({ stdout: stdout });
+      return;
+    }
+    var err = aborted
+      ? {
+          aborted: true,
+          name: "AbortError",
+          code: "ABORT_ERR",
+          message: "The operation was aborted",
+          killed: killed,
+          signal: ended,
+          stdout: stdout,
+          stderr: stderr
+        }
+      : {
+          name: failure && failure.name,
+          code: (failure && failure.code) !== undefined ? failure.code : code,
+          errno: failure && failure.errno,
+          syscall: failure && failure.syscall,
+          path: failure && failure.path,
+          message:
+            (failure && failure.message) ||
+            ("Command failed: " + [req.file].concat(req.args).join(" ") + "\\n" + stderr),
+          killed: killed,
+          signal: ended,
+          stdout: stdout,
+          stderr: stderr
+        };
+    done({ error: err });
+  };
+  ["stdout", "stderr"].forEach(function(stream) {
+    child[stream].on("data", function(chunk) {
+      var room = req.maxBuffer - bytes[stream];
+      bytes[stream] += chunk.length;
+      output[stream].push(chunk.length > room ? chunk.subarray(0, Math.max(room, 0)) : chunk);
+      if (bytes[stream] > req.maxBuffer && !failure) {
+        failure = {
+          name: "RangeError",
+          code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+          message: stream + " maxBuffer length exceeded"
+        };
+        stop(false);
+      }
+    });
+  });
+  child.on("error", function(caught) {
+    failure = failure || {
+      name: caught.name,
+      code: caught.code,
+      errno: caught.errno,
+      syscall: caught.syscall,
+      path: caught.path,
+      message: caught.message
+    };
+    child.stdout.destroy();
+    child.stderr.destroy();
+    settle(null, null);
+  });
+  child.once("close", settle);
+  return function() { stop(true); };
+})`;
+
+const runDirectSubprocess = new Function(
+  `return ${SUBPROCESS_RUNNER_SOURCE}`,
+)() as SubprocessRunner;
+
+function buildSubprocessError(cmd: string, payload: SubprocessErrorPayload): Error {
+  const base =
+    payload.name === "RangeError" ? new RangeError(payload.message) : new Error(payload.message);
+  if (payload.name && payload.name !== "RangeError") base.name = payload.name;
   return Object.assign(base, {
+    ...(payload.code !== undefined ? { code: payload.code } : {}),
+    ...(payload.errno !== undefined ? { errno: payload.errno } : {}),
+    ...(payload.syscall !== undefined ? { syscall: payload.syscall } : {}),
+    ...(payload.path !== undefined ? { path: payload.path } : {}),
+    killed: payload.killed,
+    signal: payload.signal,
     cmd,
-    stdout,
-    stderr,
-    ...(failure ? {} : { killed, signal: ended }),
-    ...(failure && killed ? { killed } : {}),
-    ...(failure && ended ? { signal: ended } : {}),
+    stdout: payload.stdout,
+    stderr: payload.stderr,
   });
 }
 
 type WorkerReply =
   | { launched: number; at: number }
   | { id: number; stdout: string }
-  | {
-      id: number;
-      error: {
-        message: string;
-        name?: string;
-        code?: string | number | null;
-        killed?: boolean;
-        signal?: NodeJS.Signals | null;
-        stdout: string;
-        stderr: string;
-      };
-    };
+  | { id: number; error: SubprocessErrorPayload };
 
 const GIT_WORKER_SOURCE = `
 const { parentPort } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
+const runSubprocess = ${SUBPROCESS_RUNNER_SOURCE};
 const active = new Map();
+const WORKER_PACE_MS = 45;
+let lastSpawnAt = 0;
+let paceQueue = Promise.resolve();
 parentPort.on("message", (msg) => {
   if (msg && msg.cancel !== undefined) {
     const cancel = active.get(msg.cancel);
@@ -213,90 +314,52 @@ parentPort.on("message", (msg) => {
   }
   const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch } = msg;
   const isCancelled = () => cancelFlag && Atomics.load(cancelFlag, 0) !== 0;
-  if (isCancelled()) {
-    parentPort.postMessage({
-      id,
-      error: { name: "AbortError", code: "ABORT_ERR", message: "The operation was aborted", killed: false, signal: null, stdout: "", stderr: "" },
-    });
-    return;
-  }
-  let child;
-  try {
-    if (observeLaunch) parentPort.postMessage({ launched: id, at: Date.now() });
-    child = spawn(file, args, { env, detached: false });
-  } catch (caught) {
-    parentPort.postMessage({
-      id,
-      error: {
-        name: caught && caught.name,
-        code: caught && caught.code,
-        message: (caught && caught.message) || String(caught),
-        killed: false,
-        signal: null,
-        stdout: "",
-        stderr: "",
-      },
-    });
-    return;
-  }
-  const output = { stdout: [], stderr: [] };
-  const bytes = { stdout: 0, stderr: 0 };
-  let failure;
-  let killed = false;
-  let settled = false;
-  let aborted = false;
-  const stop = (isAbort) => {
-    if (killed || child.exitCode !== null || child.signalCode !== null) return;
-    killed = true;
-    if (isAbort) aborted = true;
-    child.stdout.destroy();
-    child.stderr.destroy();
-    try { child.kill("SIGTERM"); } catch {}
-  };
-  active.set(id, () => stop(true));
-  const timer = timeoutMs ? setTimeout(() => stop(false), timeoutMs) : undefined;
-  const settle = (code, ended) => {
-    if (settled) return;
-    settled = true;
-    active.delete(id);
-    if (timer) clearTimeout(timer);
-    const stdout = Buffer.concat(output.stdout).toString("utf8");
-    const stderr = Buffer.concat(output.stderr).toString("utf8");
-    if (!aborted && !failure && code === 0 && ended === null) {
-      parentPort.postMessage({ id, stdout });
-      return;
-    }
-    const err = aborted
-      ? { name: "AbortError", code: "ABORT_ERR", message: "The operation was aborted", killed, signal: ended, stdout, stderr }
-      : {
-          name: failure && failure.name,
-          code: (failure && failure.code) !== undefined ? failure.code : code,
-          message: (failure && failure.message) || ("Command failed: " + [file, ...args].join(" ") + "\\n" + stderr),
-          killed,
-          signal: ended,
-          stdout,
-          stderr,
+  paceQueue = paceQueue.then(
+    () =>
+      new Promise((resolveSlot) => {
+        const startRun = () => {
+          if (isCancelled()) {
+            parentPort.postMessage({
+              id,
+              error: {
+                aborted: true,
+                name: "AbortError",
+                code: "ABORT_ERR",
+                message: "The operation was aborted",
+                killed: false,
+                signal: null,
+                stdout: "",
+                stderr: "",
+              },
+            });
+            resolveSlot();
+            return;
+          }
+          const stop = runSubprocess(
+            {
+              spawn,
+              killGroup: () => {},
+              onLaunch: () => {
+                lastSpawnAt = Date.now();
+                if (observeLaunch) parentPort.postMessage({ launched: id, at: lastSpawnAt });
+                resolveSlot();
+              },
+            },
+            { file, args, env, maxBuffer, timeoutMs, ownGroup: false },
+            (result) => {
+              active.delete(id);
+              parentPort.postMessage(
+                "stdout" in result ? { id, stdout: result.stdout } : { id, error: result.error },
+              );
+            },
+          );
+          active.set(id, stop);
         };
-    parentPort.postMessage({ id, error: err });
-  };
-  for (const stream of ["stdout", "stderr"]) {
-    child[stream].on("data", (chunk) => {
-      const room = maxBuffer - bytes[stream];
-      bytes[stream] += chunk.length;
-      output[stream].push(chunk.length > room ? chunk.subarray(0, Math.max(room, 0)) : chunk);
-      if (bytes[stream] > maxBuffer && !failure) {
-        failure = { name: "RangeError", code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", message: stream + " maxBuffer length exceeded" };
-        stop(false);
-      }
-    });
-  }
-  child.on("error", (caught) => {
-    failure = failure || { name: caught.name, code: caught.code, message: caught.message };
-    child.stdout.destroy();
-    child.stderr.destroy();
-    settle(null, null);
-  });
-  child.once("close", settle);
+        const waitMs = Math.max(0, WORKER_PACE_MS - (Date.now() - lastSpawnAt));
+        if (waitMs === 0) startRun();
+        else setTimeout(startRun, waitMs);
+      }),
+  );
 });
 `;
 
@@ -338,27 +401,19 @@ function ensureGitWorker(): GitWorkerHandle {
       entry.resolve(reply.stdout);
       return;
     }
-    if (reply.error.name === "AbortError" && entry.signal) {
+    if (reply.error.aborted && entry.signal) {
       entry.reject(
         Object.assign(abortError(entry.signal), {
           cmd: entry.cmd,
           stdout: reply.error.stdout,
           stderr: reply.error.stderr,
+          killed: reply.error.killed,
+          signal: reply.error.signal,
         }),
       );
       return;
     }
-    entry.reject(
-      buildSubprocessError(
-        entry.cmd,
-        reply.error.stdout,
-        reply.error.stderr,
-        { name: reply.error.name, code: reply.error.code, message: reply.error.message },
-        typeof reply.error.code === "number" ? reply.error.code : null,
-        Boolean(reply.error.killed),
-        reply.error.signal ?? null,
-      ),
-    );
+    entry.reject(buildSubprocessError(entry.cmd, reply.error));
   });
   const failAll = (caught: Error) => {
     if (currentGitWorker === handle) currentGitWorker = undefined;
@@ -378,6 +433,13 @@ function ensureGitWorker(): GitWorkerHandle {
   });
   currentGitWorker = handle;
   return handle;
+}
+
+/** Test-only helper to terminate the current Windows Git worker so replacement is exercised. */
+export async function terminateGitWorkerForTest(): Promise<void> {
+  const handle = currentGitWorker;
+  if (!handle) return;
+  await handle.worker.terminate();
 }
 
 function runGitInWindowsWorker(
