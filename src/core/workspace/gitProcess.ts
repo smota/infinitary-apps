@@ -29,6 +29,7 @@ let launchObserver:
       inWorker?: boolean,
     ) => void)
   | undefined;
+let queuedObserver: ((args: readonly string[]) => void) | undefined;
 
 /**
  * Runs `fn` with a background pacing policy applied at the actual Git launch
@@ -53,8 +54,10 @@ export function setGitProcessLaunchObserver(
         inWorker?: boolean,
       ) => void)
     | undefined,
+  onQueued?: (args: readonly string[]) => void,
 ): void {
   launchObserver = observer;
+  queuedObserver = onQueued;
 }
 
 /**
@@ -169,7 +172,7 @@ type SubprocessRunner = (
   deps: {
     spawn: typeof spawn;
     killGroup: (pid: number) => void;
-    onLaunch: () => void;
+    onLaunch: (pid?: number) => void;
   },
   req: {
     file: string;
@@ -185,8 +188,8 @@ type SubprocessRunner = (
 const SUBPROCESS_RUNNER_SOURCE = `(function(deps, req, done) {
   var child;
   try {
-    deps.onLaunch();
     child = deps.spawn(req.file, req.args, { env: req.env, detached: req.ownGroup });
+    deps.onLaunch(child.pid);
   } catch (caught) {
     done({
       error: {
@@ -316,7 +319,8 @@ function buildSubprocessError(cmd: string, payload: SubprocessErrorPayload): Err
 }
 
 type WorkerReply =
-  | { launched: number; at: number }
+  | { queued: number }
+  | { launched: number; at: number; pid?: number }
   | { id: number; stdout: string }
   | { id: number; error: SubprocessErrorPayload };
 
@@ -333,7 +337,7 @@ parentPort.on("message", (msg) => {
     if (cancel) cancel();
     return;
   }
-  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch, paceMs } = msg;
+  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch, observeQueue, paceMs } = msg;
   const isCancelled = () => cancelFlag && Atomics.load(cancelFlag, 0) !== 0;
   paceQueue = paceQueue.then(
     () =>
@@ -360,9 +364,9 @@ parentPort.on("message", (msg) => {
             {
               spawn,
               killGroup: () => {},
-              onLaunch: () => {
+              onLaunch: (pid) => {
                 lastSpawnAt = Date.now();
-                if (observeLaunch) parentPort.postMessage({ launched: id, at: lastSpawnAt });
+                if (observeLaunch) parentPort.postMessage({ launched: id, at: lastSpawnAt, pid });
                 resolveSlot();
               },
             },
@@ -378,8 +382,12 @@ parentPort.on("message", (msg) => {
         };
         const delayMs = typeof paceMs === "number" ? paceMs : 45;
         const waitMs = Math.max(0, delayMs - (Date.now() - lastSpawnAt));
-        if (waitMs === 0) startRun();
-        else setTimeout(startRun, waitMs);
+        if (waitMs === 0) {
+          startRun();
+        } else {
+          if (observeQueue) parentPort.postMessage({ queued: id });
+          setTimeout(startRun, waitMs);
+        }
       }),
   );
 });
@@ -388,6 +396,7 @@ parentPort.on("message", (msg) => {
 type PendingWorkerCall = {
   args: readonly string[];
   cmd: string;
+  pid?: number;
   signal?: AbortSignal;
   onAbort?: () => void;
   resolve: (stdout: string) => void;
@@ -409,9 +418,17 @@ function ensureGitWorker(): GitWorkerHandle {
   const handle: GitWorkerHandle = { worker, pending };
   worker.unref();
   worker.on("message", (reply: WorkerReply) => {
+    if ("queued" in reply) {
+      const entry = pending.get(reply.queued);
+      if (entry) queuedObserver?.(entry.args);
+      return;
+    }
     if ("launched" in reply) {
       const entry = pending.get(reply.launched);
-      if (entry) launchObserver?.(entry.args, entry.signal, reply.at, true);
+      if (entry) {
+        entry.pid = reply.pid;
+        launchObserver?.(entry.args, entry.signal, reply.at, true);
+      }
       return;
     }
     const entry = pending.get(reply.id);
@@ -441,6 +458,13 @@ function ensureGitWorker(): GitWorkerHandle {
     if (currentGitWorker === handle) currentGitWorker = undefined;
     for (const [id, entry] of pending) {
       pending.delete(id);
+      if (entry.pid !== undefined) {
+        try {
+          process.kill(entry.pid, "SIGTERM");
+        } catch {
+          // Child already exited.
+        }
+      }
       if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
       entry.reject(caught);
     }
@@ -513,6 +537,7 @@ function runGitInWindowsWorker(
         timeoutMs,
         cancelFlag,
         observeLaunch: launchObserver !== undefined,
+        observeQueue: queuedObserver !== undefined,
         paceMs,
       });
     } catch (caught) {

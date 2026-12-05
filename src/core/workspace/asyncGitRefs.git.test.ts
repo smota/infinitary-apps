@@ -537,6 +537,46 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ).toBeUndefined();
     }
     await expect(workspace.dispatchBase(badFmt, "origin", { fetch: false })).rejects.toThrow();
+
+    // Bare `repositoryformatversion` key (invalid integer) and malformed `packed-refs` record also defer to Git.
+    const { clone: bareFmt, sha: bareFmtSha } = await initRemoteAndClone("main");
+    await git(bareFmt, ["pack-refs", "--all"]);
+    expect(await workspace.dispatchBase(bareFmt, "origin", { fetch: false })).toEqual({
+      sha: bareFmtSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    const bareFmtSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(bareFmt, bareFmtSha)
+        : undefined;
+    appendFileSync(join(bareFmt, ".git", "config"), "\n[core]\n\trepositoryformatversion\n");
+    if (bareFmtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(bareFmt, "origin", {
+          objectsKey: bareFmtSnap.objectsKey,
+          oids: new Map([[bareFmtSha, bareFmtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(bareFmt, "origin", { fetch: false })).rejects.toThrow();
+
+    // Malformed packed-refs line must defer rather than skipping.
+    const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");
+    await git(badPack, ["pack-refs", "--all"]);
+    const badPackSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badPack, badPackSha)
+        : undefined;
+    appendFileSync(join(badPack, ".git", "packed-refs"), "not-a-valid-packed-ref-line\n");
+    if (badPackSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badPack, "origin", {
+          objectsKey: badPackSnap.objectsKey,
+          oids: new Map([[badPackSha, badPackSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
   });
 
   it.runIf(process.platform === "win32")(

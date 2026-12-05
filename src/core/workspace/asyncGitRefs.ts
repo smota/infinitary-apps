@@ -6,7 +6,8 @@ const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/;
 const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
-const REPO_FORMAT_VERSION_PATTERN = /^\s*repositoryformatversion\s*=\s*([^#;]*?)\s*(?:[#;].*)?$/i;
+const REPO_FORMAT_VERSION_PATTERN =
+  /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*|\s*(?:[#;].*)?)$/i;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -198,7 +199,8 @@ async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLay
 
   const content = await readTextStrict(dotGit, signal);
   if (!content || signal?.aborted) return undefined;
-  const rawDir = content.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  const firstLine = content.split(/\r?\n/, 1)[0] ?? "";
+  const rawDir = firstLine.match(/^gitdir:\s*(.+)$/)?.[1]?.trim();
   if (!rawDir) return undefined;
   const gitDir = resolve(repo, rawDir);
   const common = await readTextStrict(join(gitDir, "commondir"), signal);
@@ -345,10 +347,11 @@ async function loadPackedRefs(
   for (const line of content.split(/\r?\n/)) {
     if (!line || line.startsWith("#") || line.startsWith("^")) continue;
     const space = line.indexOf(" ");
-    if (space <= 0) continue;
+    if (space <= 0) return null;
     const sha = line.slice(0, space);
     const ref = line.slice(space + 1).trim();
-    if (ref && SHA_PATTERN.test(sha)) refs.set(ref, sha.toLowerCase());
+    if (!ref || !SHA_PATTERN.test(sha)) return null;
+    refs.set(ref, sha.toLowerCase());
   }
   return refs;
 }

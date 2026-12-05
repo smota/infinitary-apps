@@ -224,6 +224,10 @@ describe("ProjectFileRules minute-pass stalls", () => {
     repo1.sha = await commitRule(repo1.path, 1, 60, "Local ahead 1.");
     repo2.sha = await commitRule(repo2.path, 2, 60, "Local ahead 2.");
 
+    const pass3Launches: Array<{ inWorker: boolean | undefined; args: readonly string[] }> = [];
+    gitProcess.setGitProcessLaunchObserver((args, _signal, _at, inWorker) => {
+      pass3Launches.push({ inWorker, args });
+    });
     const pass3Open = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     headCalls = 0;
     maxConcurrentHeads = 0;
@@ -241,7 +245,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
       )
       .toBe(true);
     const pass3Close = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
+    gitProcess.setGitProcessLaunchObserver(undefined);
     expect(maxConcurrentHeads).toBe(1);
+    if (typeof process.getuid !== "function") {
+      expect(pass3Launches.length).toBeGreaterThan(0);
+      expect(pass3Launches.every((launch) => launch.inWorker === true)).toBe(true);
+      expect(pass3Launches.some((launch) => launch.args.includes("fetch"))).toBe(false);
+    }
     if (pass3Open && pass3Close) {
       expect(stallsInWindow(pass3Open, pass3Close)).toEqual([]);
     }
@@ -913,16 +923,25 @@ describe("ProjectFileRules minute-pass stalls", () => {
       }
 
       // 2. Queued cancellation: hold the worker queue behind an acknowledged slow spawn while
-      // a second request queues in the worker's pacing slot, then abort it before it spawns.
+      // a second request is acknowledged inside the worker's pacing slot, then abort it before spawn.
       observed.length = 0;
       let onFirstSpawned: (() => void) | undefined;
       const firstSpawned = new Promise<void>((resolve) => {
         onFirstSpawned = resolve;
       });
-      gitProcess.setGitProcessLaunchObserver((args, _signal, at, inWorker) => {
-        observed.push({ args, inWorker, at });
-        onFirstSpawned?.();
+      let onWorkerQueued: (() => void) | undefined;
+      const workerQueued = new Promise<void>((resolve) => {
+        onWorkerQueued = resolve;
       });
+      gitProcess.setGitProcessLaunchObserver(
+        (args, _signal, at, inWorker) => {
+          observed.push({ args, inWorker, at });
+          onFirstSpawned?.();
+        },
+        (args) => {
+          if (args.includes("--short")) onWorkerQueued?.();
+        },
+      );
       const queuedAbort = new AbortController();
       const queuedReason = new Error("queued-cancel");
       const firstRun = gitProcess.withBackgroundGitGate(
@@ -934,17 +953,10 @@ describe("ProjectFileRules minute-pass stalls", () => {
           }),
       );
       await firstSpawned;
-      let releaseQueuedGate: (() => void) | undefined;
-      const queuedGateEntered = new Promise<void>((resolve) => {
-        releaseQueuedGate = resolve;
-      });
       const secondQueued = gitProcess.withBackgroundGitGate(
         {
           wait: async () => {},
-          paceMs: () => {
-            releaseQueuedGate?.();
-            return 500;
-          },
+          paceMs: () => 500,
         },
         () =>
           gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "--short", "HEAD"], {
@@ -953,8 +965,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
             signal: queuedAbort.signal,
           }),
       );
-      await queuedGateEntered;
-      await Promise.resolve();
+      await workerQueued;
       const secondAssertion = expect(secondQueued).rejects.toMatchObject({
         name: "AbortError",
         cause: queuedReason,
@@ -1053,8 +1064,10 @@ describe("ProjectFileRules minute-pass stalls", () => {
       expect((overflowErr as { killed?: boolean }).killed).toBeUndefined();
 
       // Overlap in-flight work with worker termination and immediate replacement work so the old
-      // worker settles its own pending call with GitWorkerFailureError without affecting the new worker.
+      // worker settles its own pending call with GitWorkerFailureError, reaps its child, and
+      // does not affect the replacement worker.
       const victimPidFile = join(scratchDir("infinitary-victim-pid-"), "pid.txt");
+      const victimTmpFile = `${victimPidFile}.tmp`;
       const victim = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
@@ -1062,7 +1075,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
             process.execPath,
             [
               "-e",
-              "require('fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 10000);",
+              "const fs = require('fs'); fs.writeFileSync(process.argv[1], String(process.pid)); fs.renameSync(process.argv[1], process.argv[2]); setTimeout(() => {}, 10000);",
+              victimTmpFile,
               victimPidFile,
             ],
             {
@@ -1078,6 +1092,14 @@ describe("ProjectFileRules minute-pass stalls", () => {
         .poll(() => existsSync(victimPidFile), { timeout: 5_000, interval: 10 })
         .toBe(true);
       const victimPid = Number(readFileSync(victimPidFile, "utf8").trim());
+      const isPidAlive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
       cleanups.push(() => {
         try {
           process.kill(victimPid);
@@ -1085,6 +1107,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
           // Already exited.
         }
       });
+      expect(isPidAlive(victimPid)).toBe(true);
       const termination = gitProcess.terminateGitWorkerForTest();
       const replacement = gitProcess.withBackgroundGitGate(
         async () => {},
@@ -1096,12 +1119,67 @@ describe("ProjectFileRules minute-pass stalls", () => {
       );
       await termination;
       await victimRejection;
+      await expect.poll(() => isPidAlive(victimPid), { timeout: 5_000, interval: 20 }).toBe(false);
       expect((await replacement).trim()).toBe(repo.sha);
-      try {
-        process.kill(victimPid);
-      } catch {
-        // Already exited.
-      }
     },
   );
+
+  it("preserves prior approval state and retries the same head when history fails with GitWorkerFailureError", async () => {
+    const repo = await makeRepo(21, false);
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-wfail-ws-")));
+    const db = freshDatabase();
+    cleanups.push(() => db.close());
+
+    const scheduler = new Scheduler({
+      store: new ScheduleStore(db),
+      notify: () => null,
+      broadcastEvent: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+    });
+
+    const reader = new ProjectFileRules({
+      scheduler,
+      repositories: () => [repo],
+      projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
+      head: async (repoDir, fetch, signal) =>
+        (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha,
+      captainMerges: () => [],
+      notify: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+      zone: () => "UTC",
+    });
+    cleanups.push(() => reader.stop());
+
+    const initialSha = repo.sha;
+    await reader.read(repo.id, { fetch: false });
+    const checkRule = scheduler.fileRules(repo.id)[0];
+    if (!checkRule) throw new Error("Expected initial rule");
+    scheduler.update(checkRule.id, {}, { enable: true });
+
+    const nextSha = await commitRule(repo.path, 21, 60, "Updated after worker failure.");
+    await git(repo.path, ["push", "-q", "origin", "main"]);
+    repo.sha = nextSha;
+
+    const realRunGit = gitProcess.runGitProcess;
+    let failRevList = true;
+    const spy = vi
+      .spyOn(gitProcess, "runGitProcess")
+      .mockImplementation(async (file, args, options) => {
+        if (failRevList && args.includes("rev-list")) {
+          failRevList = false;
+          throw new gitProcess.GitWorkerFailureError("simulated worker interruption");
+        }
+        return realRunGit(file, args, options);
+      });
+
+    // Interrupted read must keep prior commit, record no invalid fault, and retry nextSha on the next pass.
+    await reader.read(repo.id, { fetch: false });
+    expect(reader.faults()).toEqual([]);
+    expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
+    expect(reader.pending(checkRule)).toBeUndefined();
+
+    spy.mockRestore();
+    await reader.read(repo.id, { fetch: false });
+    expect(reader.pending(checkRule)).toMatchObject({ commit: nextSha });
+  });
 });
