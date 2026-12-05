@@ -834,26 +834,44 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
         expect(fastResult).toBeUndefined();
       } finally {
         if (unblockTimer) clearTimeout(unblockTimer);
-        // If a regression blocked `open`, synchronize a writer unblock and join `fastPromise` before cleanup.
+        // If a regression blocked `open`, keep retrying writer unblock until `fastPromise` settles and joins.
         if (!settledBeforeWriter) {
-          for (let attempt = 0; attempt < 50 && !settledBeforeWriter; attempt += 1) {
+          const deadline = Date.now() + 5_000;
+          while (!settledBeforeWriter && Date.now() < deadline) {
             const writer = await open(
               packedPath,
               constants.O_WRONLY | (constants.O_NONBLOCK ?? 0),
             ).catch(() => undefined);
             if (writer) {
               await writer.close().catch(() => {});
-              break;
             }
-            await new Promise((resolve) => setTimeout(resolve, 20));
+            await Promise.race([
+              fastPromise.catch(() => {}),
+              new Promise((resolve) => setTimeout(resolve, 15)),
+            ]);
           }
-          await Promise.race([
-            fastPromise.catch(() => {}),
-            new Promise((resolve) => setTimeout(resolve, 1_000)),
-          ]);
+          await fastPromise;
         }
       }
     }
+
+    // Unterminated quoted value after valid [remote "origin"] must defer to Git.
+    const { clone: badQuoteCfg, sha: badQuoteSha } = await initRemoteAndClone("main");
+    await git(badQuoteCfg, ["pack-refs", "--all"]);
+    const badQuoteSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badQuoteCfg, badQuoteSha)
+        : undefined;
+    appendFileSync(join(badQuoteCfg, ".git", "config"), '\n[user]\n\tname = "unterminated\n');
+    if (badQuoteSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badQuoteCfg, "origin", {
+          objectsKey: badQuoteSnap.objectsKey,
+          oids: new Map([[badQuoteSha, badQuoteSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(badQuoteCfg, "origin", { fetch: false })).rejects.toThrow();
 
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");

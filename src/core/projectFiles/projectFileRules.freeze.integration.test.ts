@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+
 import { type FreezeLine, FreezeRecorder } from "@core/freeze/freezeRecorder";
 import { armWatchdog } from "@core/freeze/watchdog";
 import { Scheduler } from "@core/orchestrator/scheduler";
@@ -1228,29 +1230,58 @@ describe("ProjectFileRules minute-pass stalls", () => {
       );
 
       // Refused containment must surface as a typed GitWorkerFailureError, never an ordinary Error,
-      // and must never launch Git.
+      // and must never launch the child binary (verified via filesystem canary independent of pending replies).
       await gitProcess.terminateGitWorkerForTest();
-      let admissionCanaryLaunches = 0;
-      gitProcess.setGitProcessLaunchObserver(() => {
-        admissionCanaryLaunches += 1;
-      });
+      const admissionCanaryFile = join(scratchDir("infinitary-admission-canary-"), "ran.txt");
       gitProcess.setGitWorkerFailContainmentForTest(true);
       try {
         await expect(
           gitProcess.withBackgroundGitGate(
             async () => {},
             () =>
-              gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
-                env: process.env,
-                maxBuffer: 1024 * 1024,
-              }),
+              gitProcess.runGitProcess(
+                process.execPath,
+                ["-e", "require('fs').writeFileSync(process.argv[1], 'ran')", admissionCanaryFile],
+                {
+                  env: process.env,
+                  maxBuffer: 1024 * 1024,
+                },
+              ),
           ),
         ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
-        expect(admissionCanaryLaunches).toBe(0);
+        expect(existsSync(admissionCanaryFile)).toBe(false);
       } finally {
         gitProcess.setGitWorkerFailContainmentForTest(false);
-        gitProcess.setGitProcessLaunchObserver(undefined);
       }
+
+      // Delayed cancellation after IPC submission (short 25ms pace) must still prevent child spawn
+      // via the synchronous cancel-marker launch boundary.
+      const delayCanaryFile = join(scratchDir("infinitary-delay-canary-"), "ran.txt");
+      const delayAbort = new AbortController();
+      const delayReason = new Error("delayed-ipc-cancel");
+      const delayCall = gitProcess.withBackgroundGitGate(
+        {
+          wait: async () => {},
+          paceMs: () => 25,
+        },
+        () =>
+          gitProcess.runGitProcess(
+            process.execPath,
+            ["-e", "require('fs').writeFileSync(process.argv[1], 'ran')", delayCanaryFile],
+            {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+              signal: delayAbort.signal,
+            },
+          ),
+      );
+      delayAbort.abort(delayReason);
+      await expect(delayCall).rejects.toMatchObject({
+        name: "AbortError",
+        cause: delayReason,
+      });
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+      expect(existsSync(delayCanaryFile)).toBe(false);
 
       // Unexpected loss of the runner itself (without calling `terminateGitWorkerForTest`)
       // must settle in-flight work with GitWorkerFailureError, reap contained children via the
@@ -1451,4 +1482,124 @@ describe("ProjectFileRules minute-pass stalls", () => {
       })
       .toBe(true);
   });
+
+  it.runIf(
+    process.platform === "win32" &&
+      existsSync(resolve("node_modules/electron/dist/electron.exe")) &&
+      existsSync(resolve("out/main/gitProcess.js")),
+  )(
+    "runs no-fetch branch selection in Electron utilityProcess with ELECTRON_RUN_AS_NODE unset",
+    async () => {
+      const repo = await makeRepo(25, false);
+      const probeDir = scratchDir("infinitary-electron-git-");
+      const probeScript = join(probeDir, "probe.cjs");
+      const resultFile = join(probeDir, "result.json");
+      const userDataDir = join(probeDir, "user-data");
+      const entryPath = resolve("out/main/gitProcess.js");
+      writeFileSync(
+        probeScript,
+        `const fs = require("node:fs");
+const { app, utilityProcess } = require("electron");
+const resultFile = ${JSON.stringify(resultFile)};
+process.on("uncaughtException", (err) => {
+  fs.writeFileSync(resultFile, JSON.stringify({ step: "uncaught", error: String(err) }));
+  app.exit(1);
+});
+fs.writeFileSync(resultFile, JSON.stringify({ step: "boot" }));
+app.setPath("userData", ${JSON.stringify(userDataDir)});
+const repoPath = ${JSON.stringify(repo.path)};
+const entryPath = ${JSON.stringify(entryPath)};
+app.whenReady().then(() => {
+  fs.writeFileSync(resultFile, JSON.stringify({ step: "ready" }));
+  const child = utilityProcess.fork(entryPath, [], {
+    serviceName: "Infinitary Git Probe",
+    env: process.env,
+    stdio: "inherit",
+  });
+  let finished = false;
+  child.once("exit", (code) => {
+    if (finished) return;
+    fs.writeFileSync(resultFile, JSON.stringify({ step: "child-exit", code }));
+    app.exit(1);
+  });
+  const seenArgs = [];
+  child.on("message", (msg) => {
+    fs.writeFileSync(resultFile, JSON.stringify({ step: "msg", msg }));
+    if (msg && msg.id === 1) {
+      if (msg.error || msg.stdout.trim() !== ${JSON.stringify(repo.sha)}) {
+        fs.writeFileSync(resultFile, JSON.stringify({ step: 1, msg }));
+        app.exit(1);
+        return;
+      }
+      const args2 = ["-C", repoPath, "rev-parse", "--verify", "origin/main"];
+      seenArgs.push(...args2);
+      child.postMessage({
+        id: 2,
+        file: "git",
+        args: args2,
+        env: { ...process.env },
+        maxBuffer: 1024 * 1024,
+        paceMs: 0,
+      });
+    } else if (msg && msg.id === 2) {
+      finished = true;
+      const ok = !msg.error && msg.stdout.trim() === ${JSON.stringify(repo.sha)} && !seenArgs.includes("fetch");
+      fs.writeFileSync(resultFile, JSON.stringify({ step: 2, ok, stdout: msg.stdout, error: msg.error }));
+      child.kill();
+      app.exit(ok ? 0 : 1);
+    }
+  });
+  child.once("spawn", () => {
+    fs.writeFileSync(resultFile, JSON.stringify({ step: "spawned", pid: child.pid }));
+    const args1 = ["-C", repoPath, "rev-parse", "--verify", "HEAD"];
+    seenArgs.push(...args1);
+    child.postMessage({
+      id: 1,
+      file: "git",
+      args: args1,
+      env: { ...process.env },
+      maxBuffer: 1024 * 1024,
+      paceMs: 0,
+    });
+  });
+  setTimeout(() => app.exit(2), 15000);
+});
+`,
+      );
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.ELECTRON_RUN_AS_NODE;
+      delete env.NODE_OPTIONS;
+      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        const electronChild = spawn(
+          resolve("node_modules/electron/dist/electron.exe"),
+          [probeScript],
+          { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+        );
+        let stderr = "";
+        electronChild.stdout?.resume();
+        electronChild.stderr?.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        const timer = setTimeout(() => {
+          electronChild.kill("SIGKILL");
+          const state = existsSync(resultFile)
+            ? readFileSync(resultFile, "utf8")
+            : "no-result-file";
+          rejectExit(
+            new Error(`Electron utilityProcess probe timed out: ${state}\nstderr: ${stderr}`),
+          );
+        }, 10_000);
+        electronChild.once("error", (err) => {
+          clearTimeout(timer);
+          rejectExit(err);
+        });
+        electronChild.once("exit", (code) => {
+          clearTimeout(timer);
+          resolveExit(code);
+        });
+      });
+      expect(exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(resultFile, "utf8"))).toMatchObject({ step: 2, ok: true });
+    },
+  );
 });

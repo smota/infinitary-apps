@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fork, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostPlatform } from "../platform";
@@ -72,7 +73,6 @@ const PROCESS_ADMISSION_ACCESS = 0x1101;
 const STILL_ACTIVE = 259;
 
 let cachedWinJobApi: WindowsJobApi | null | undefined;
-let nextWorkerJobSeq = 1;
 
 function windowsJobApi(): WindowsJobApi | null {
   if (cachedWinJobApi !== undefined) return cachedWinJobApi;
@@ -119,8 +119,7 @@ function createWindowsWorkerJob(): WindowsHandle {
   if (!api) {
     throw new GitWorkerFailureError("Windows job containment API unavailable for Git runner");
   }
-  const jobName = `Local\\infinitary-git-worker-${process.pid}-${nextWorkerJobSeq++}`;
-  const jobHandle = api.createJobObject(null, jobName);
+  const jobHandle = api.createJobObject(null, null);
   if (!jobHandle) {
     throw new GitWorkerFailureError("Failed to create Windows job object for Git runner");
   }
@@ -231,7 +230,12 @@ function createNodeFallbackSpawner(): GitRunnerSpawner {
       return {
         spawned,
         postMessage: (message) => {
-          if (!exited && child.connected) child.send(message);
+          if (exited || !child.connected) {
+            throw new Error("Git runner IPC channel is disconnected");
+          }
+          if (!child.send(message)) {
+            throw new Error("Git runner IPC send failed");
+          }
         },
         onMessage: (listener) => {
           child.on("message", (msg) => listener(msg as GitRunnerReply));
@@ -328,6 +332,7 @@ function abortError(signal: AbortSignal): Error {
 type PendingRunnerCall = {
   args: readonly string[];
   cmd: string;
+  cancelPath?: string;
   signal?: AbortSignal;
   onAbort?: () => void;
   resolve: (stdout: string) => void;
@@ -338,6 +343,7 @@ type GitRunnerHandle = {
   runner: GitRunnerProcess;
   pending: Map<number, PendingRunnerCall>;
   jobHandle?: WindowsHandle;
+  cancelDir?: string;
   admitted: Promise<void>;
   retired: boolean;
   pid?: number;
@@ -345,6 +351,15 @@ type GitRunnerHandle = {
 
 let currentGitRunner: GitRunnerHandle | undefined;
 let nextRunnerCallId = 1;
+
+function cleanupCancelPath(cancelPath: string | undefined): void {
+  if (!cancelPath) return;
+  try {
+    rmSync(cancelPath, { force: true });
+  } catch {
+    // Ignore best-effort cleanup.
+  }
+}
 
 function retireRunner(handle: GitRunnerHandle, reason: string): void {
   if (handle.retired) return;
@@ -357,6 +372,14 @@ function retireRunner(handle: GitRunnerHandle, reason: string): void {
   }
   terminateAndCloseWindowsJob(handle.jobHandle);
   handle.jobHandle = undefined;
+  if (handle.cancelDir) {
+    try {
+      rmSync(handle.cancelDir, { recursive: true, force: true });
+    } catch {
+      // Ignore best-effort cleanup.
+    }
+    handle.cancelDir = undefined;
+  }
   for (const [id, entry] of handle.pending) {
     handle.pending.delete(id);
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
@@ -418,6 +441,7 @@ function ensureGitRunner(): GitRunnerHandle {
     const entry = pending.get(reply.id);
     if (!entry) return;
     pending.delete(reply.id);
+    cleanupCancelPath(entry.cancelPath);
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
     if ("stdout" in reply) {
       entry.resolve(reply.stdout);
@@ -495,14 +519,28 @@ async function runGitInWindowsWorker(
 
   return new Promise((resolve, reject) => {
     const id = nextRunnerCallId++;
+    let cancelPath: string | undefined;
+    if (signal) {
+      if (!handle.cancelDir) {
+        handle.cancelDir = mkdtempSync(join(tmpdir(), "infinitary-git-cancel-"));
+      }
+      cancelPath = join(handle.cancelDir, `${id}.cancel`);
+    }
     const onAbort = () => {
+      if (cancelPath) {
+        try {
+          writeFileSync(cancelPath, "1");
+        } catch {
+          // Ignore best-effort cancel marker write; IPC cancel follows.
+        }
+      }
       try {
         if (!handle.retired) handle.runner.postMessage({ cancel: id });
-      } catch {
-        // Runner is already shutting down; retireRunner settles pending calls.
+      } catch (caught) {
+        retireRunner(handle, caught instanceof Error ? caught.message : String(caught));
       }
     };
-    handle.pending.set(id, { args, cmd, signal, onAbort, resolve, reject });
+    handle.pending.set(id, { args, cmd, cancelPath, signal, onAbort, resolve, reject });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       handle.runner.postMessage({
@@ -512,6 +550,7 @@ async function runGitInWindowsWorker(
         env,
         maxBuffer,
         timeoutMs,
+        ...(cancelPath ? { cancelPath } : {}),
         observeLaunch: launchObserver !== undefined,
         observeQueue: queuedObserver !== undefined,
         paceMs,
@@ -560,7 +599,13 @@ export async function runGitProcess(
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    const stop = runDirectSubprocess(
+    let stop: (() => void) | undefined;
+    const onAbort = () => {
+      stop?.();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const ownGroup = hostPlatform() !== "win32" && Boolean(timeoutMs || signal);
+    stop = runDirectSubprocess(
       {
         spawn,
         killGroup: (pid) => {
@@ -570,7 +615,7 @@ export async function runGitProcess(
           launchObserver?.(args, signal, Date.now(), false);
         },
       },
-      { file, args, env, maxBuffer, timeoutMs, ownGroup: hostPlatform() !== "win32" },
+      { file, args, env, maxBuffer, timeoutMs, ownGroup },
       (result) => {
         if (settled) return;
         settled = true;
@@ -594,9 +639,5 @@ export async function runGitProcess(
         reject(buildSubprocessError(cmd, result.error as SubprocessErrorPayload));
       },
     );
-    const onAbort = () => {
-      stop();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }

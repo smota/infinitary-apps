@@ -9,6 +9,8 @@ const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const REPO_FORMAT_VERSION_PATTERN =
   /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
+const CONFIG_ASSIGNMENT_PATTERN =
+  /^\s*[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*(?:"[^"\\]*"|[^"\\#;]*?)\s*)?(?:[#;].*)?$/;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -241,6 +243,8 @@ function parseRemoteNames(config: string): Set<string> | undefined {
       }
       continue;
     }
+    if (/^\s*(?:[#;].*)?$/.test(line)) continue;
+    if (!CONFIG_ASSIGNMENT_PATTERN.test(line)) return undefined;
     if (inCore) {
       const versionMatch = line.match(REPO_FORMAT_VERSION_PATTERN);
       if (versionMatch && versionMatch[1]?.trim() !== "0") return undefined;

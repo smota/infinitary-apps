@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { runDirectSubprocess, type SubprocessErrorPayload } from "./gitSubprocess.ts";
 
 export type GitRunnerRequest =
@@ -10,6 +11,7 @@ export type GitRunnerRequest =
       env: NodeJS.ProcessEnv;
       maxBuffer: number;
       timeoutMs?: number;
+      cancelPath?: string;
       observeLaunch?: boolean;
       observeQueue?: boolean;
       paceMs?: number;
@@ -83,8 +85,20 @@ port.listen((msg) => {
     return;
   }
 
-  const { id, file, args, env, maxBuffer, timeoutMs, observeLaunch, observeQueue, paceMs } = msg;
-  if (cancelledIds.has(id)) {
+  const {
+    id,
+    file,
+    args,
+    env,
+    maxBuffer,
+    timeoutMs,
+    cancelPath,
+    observeLaunch,
+    observeQueue,
+    paceMs,
+  } = msg;
+  const isCancelled = () => cancelledIds.has(id) || (cancelPath ? existsSync(cancelPath) : false);
+  if (isCancelled()) {
     cancelledIds.delete(id);
     port.send({ id, error: abortPayload() });
     return;
@@ -102,7 +116,7 @@ port.listen((msg) => {
 
         const startRun = () => {
           active.delete(id);
-          if (cancelledIds.has(id)) {
+          if (isCancelled()) {
             cancelledIds.delete(id);
             port.send({ id, error: abortPayload() });
             releaseSlot();

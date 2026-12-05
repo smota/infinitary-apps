@@ -29,7 +29,10 @@ export function createGitProcessSpawner(entryPath: string): GitRunnerSpawner {
       return {
         spawned,
         postMessage: (message) => {
-          if (!exited) child.postMessage(message);
+          if (exited) {
+            throw new Error("Git utility process has exited");
+          }
+          child.postMessage(message);
         },
         onMessage: (listener) => {
           child.on("message", listener);
