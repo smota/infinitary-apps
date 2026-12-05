@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import koffi from "koffi";
 import type { ProcessReading } from "./processResources";
-import { type DescendantTarget, windowsFfiWorker } from "./windowsFfiWorker";
+import { type ActiveJobSpec, type DescendantTarget, windowsFfiWorker } from "./windowsFfiWorker";
 
 /**
  * What Windows lists of its programs, read from the system itself rather
@@ -204,18 +204,16 @@ export function readWindowsLoopbackOwners(ends: LoopbackPorts): number[] | null 
   }
 }
 
-/** Loopback client owners paired with their verified birth stamp at read time. */
+/** Loopback client owners paired with their birth stamp, preserving unresolved owners as undefined. */
 export function readWindowsLoopbackOwnersWithBirth(
   ends: LoopbackPorts,
-): Array<{ pid: number; started: string }> | null {
+): Array<{ pid: number; started: string | undefined }> | null {
   const pids = readWindowsLoopbackOwners(ends);
   if (!pids) return null;
-  const bound: Array<{ pid: number; started: string }> = [];
-  for (const pid of pids) {
-    const started = withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION, birthOf);
-    if (started) bound.push({ pid, started });
-  }
-  return bound;
+  return pids.map((pid) => ({
+    pid,
+    started: withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION, birthOf),
+  }));
 }
 
 function withProcess<T>(pid: number, access: number, read: (process: Handle) => T): T | undefined {
@@ -399,26 +397,32 @@ function jobMembers(job: Handle): number[] | null {
  * job sets no limit: nothing in it is slowed, capped or ended for being in it.
  */
 export class WindowsJobs {
-  private readonly jobs = new Map<number, { handle: Handle; started: string }>();
+  private readonly jobs = new Map<number, { handle: Handle; started: string; adopted: boolean }>();
   private readonly pending = new Map<
     number,
-    { started: string; promise: Promise<string | undefined> }
+    { started: string; promise: Promise<{ started: string; adopted: boolean } | undefined> }
   >();
 
+  /** Whether `pid` with `started` has completed descendant adoption. */
+  isAdopted(pid: number, started: string): boolean {
+    const held = this.jobs.get(pid);
+    return held !== undefined && held.started === started && held.adopted;
+  }
+
   /**
-   * Make the program lead a job of its own, when it still has the birth the
-   * app read (`started`; absent, whatever birth it has): every program it
-   * starts from now on is in its group. The answer is the leader's birth,
-   * or undefined when the app cannot reach it, it has ended, adoption failed,
-   * or a job the app keeps under its number still holds a program.
+   * Make the program lead a job of its own and return its own birth and
+   * whether descendant adoption completed, or undefined when refused.
    */
-  async lead(
+  async leadOwn(
     pid: number,
     started?: string,
     rows?: readonly ProcessReading[],
-  ): Promise<string | undefined> {
+  ): Promise<{ started: string; adopted: boolean } | undefined> {
     const held = this.jobs.get(pid);
-    if (held && held.started === started) return started;
+    if (held && held.started === started) {
+      if (held.adopted) return { started: held.started, adopted: true };
+      return undefined;
+    }
     const inflight = this.pending.get(pid);
     if (inflight) {
       return started === undefined || inflight.started === started ? inflight.promise : undefined;
@@ -465,15 +469,18 @@ export class WindowsJobs {
       return undefined;
     }
     if (!birth) return undefined;
-    if (!createdJob || !name) return birth;
+    if (!createdJob || !name) {
+      const existing = this.jobs.get(pid);
+      return existing?.started === birth ? { started: birth, adopted: existing.adopted } : undefined;
+    }
     const job = createdJob;
     const jobTitle = name;
     const leaderBirth = birth;
     const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
     if (targets && targets.length === 0) {
       this.jobs.delete(pid);
-      this.jobs.set(pid, { handle: job, started: leaderBirth });
-      return leaderBirth;
+      this.jobs.set(pid, { handle: job, started: leaderBirth, adopted: true });
+      return { started: leaderBirth, adopted: true };
     }
     const adoption = (async () => {
       try {
@@ -484,20 +491,35 @@ export class WindowsJobs {
           assignedAtFiletime,
           targets,
         );
-        // Retain known leader membership in this.jobs once AssignProcessToJobObject succeeded,
-        // while returning undefined if adoption failed or timed out so callers know adoption did not finish.
+        const adopted = status === "adopted";
         if (!this.jobs.has(pid)) {
-          this.jobs.set(pid, { handle: job, started: leaderBirth });
+          this.jobs.set(pid, { handle: job, started: leaderBirth, adopted });
         } else {
           system().closeHandle(job);
         }
-        return status === "adopted" ? leaderBirth : undefined;
+        return { started: leaderBirth, adopted };
       } finally {
         if (this.pending.get(pid)?.promise === adoption) this.pending.delete(pid);
       }
     })();
     this.pending.set(pid, { started: leaderBirth, promise: adoption });
     return adoption;
+  }
+
+  /**
+   * Make the program lead a job of its own, when it still has the birth the
+   * app read (`started`; absent, whatever birth it has): every program it
+   * starts from now on is in its group. The answer is the leader's birth,
+   * or undefined when the app cannot reach it, it has ended, adoption failed,
+   * or a job the app keeps under its number still holds a program.
+   */
+  async lead(
+    pid: number,
+    started?: string,
+    rows?: readonly ProcessReading[],
+  ): Promise<string | undefined> {
+    const result = await this.leadOwn(pid, started, rows);
+    return result?.adopted ? result.started : undefined;
   }
 
   /** Find a job the app made before it restarted, while a program is still in it. */
@@ -508,10 +530,29 @@ export class WindowsJobs {
     try {
       const job = system().openJob(JOB_ACCESS, 0, jobName(pid, started));
       if (!job) return false;
-      this.jobs.set(pid, { handle: job, started });
+      this.jobs.set(pid, { handle: job, started, adopted: true });
       return true;
     } catch {
       return false;
+    }
+  }
+
+  activeSpecs(): ActiveJobSpec[] {
+    return [...this.jobs].map(([leader, { started }]) => ({
+      leader,
+      jobName: jobName(leader, started),
+      started,
+    }));
+  }
+
+  releaseEnded(leaders: readonly number[]): void {
+    if (leaders.length === 0) return;
+    const { closeHandle } = system();
+    for (const leader of leaders) {
+      const entry = this.jobs.get(leader);
+      if (!entry) continue;
+      closeHandle(entry.handle);
+      this.jobs.delete(leader);
     }
   }
 
@@ -559,26 +600,15 @@ export const windowsJobs = new WindowsJobs();
 export async function readWindowsProcesses(
   jobs: WindowsJobs = windowsJobs,
 ): Promise<ProcessReading[] | null> {
-  // Run table read on the worker first so any queued `joinStarted` finishes before `jobs.members()`.
-  const rows = await windowsFfiWorker.readTable();
-  const lists = jobs.members();
-  if (!rows || !lists) return null;
-  const groups = groupsFromJobs(lists);
-  for (const row of rows) {
-    const group = groups.get(row.pid);
-    if (!group) {
-      row.group = 0;
-      continue;
-    }
-    // Verify the process at `row.pid` still has `row.started` so a PID reused between
-    // the worker table read and `jobs.members()` is never misattributed to the job.
-    if (row.started && windowsRunHolds(row.pid, row.started) !== true) {
-      row.group = 0;
-      continue;
-    }
+  const result = await windowsFfiWorker.readTableWithJobs(jobs.activeSpecs());
+  if (!result) return null;
+  jobs.releaseEnded(result.endedLeaders);
+  const groups = new Map(result.groups);
+  for (const row of result.rows) {
+    const group = groups.get(row.pid) ?? 0;
     row.group = group;
-    const started = jobs.started(group);
+    const started = group ? jobs.started(group) : undefined;
     if (started) row.groupStarted = started;
   }
-  return rows;
+  return result.rows;
 }

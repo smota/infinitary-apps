@@ -153,6 +153,7 @@ export type LoadJobs = {
     rows?: readonly ProcessReading[],
   ) => Promise<string | undefined> | string | undefined;
   adopt: (pid: number, started: string) => boolean;
+  isAdopted?: (pid: number, started: string) => boolean;
 };
 
 /**
@@ -617,9 +618,16 @@ export class LoadLine {
         `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
       );
     let awaitedLead = false;
-    if (row.group !== row.pid) {
+    const jobs = this.jobs();
+    const needsAdoption =
+      row.group !== row.pid ||
+      (jobs && "isAdopted" in jobs && typeof jobs.isAdopted === "function"
+        ? !jobs.isAdopted(row.pid, row.started)
+        : false);
+    if (needsAdoption && jobs) {
       awaitedLead = true;
-      if ((await this.jobs()?.lead(row.pid, row.started)) === row.started) row.group = row.pid;
+      if ((await jobs.lead(row.pid, row.started)) === row.started) row.group = row.pid;
+      else row.group = 0;
     }
     if (awaitedLead) {
       this.check();
@@ -628,6 +636,8 @@ export class LoadLine {
         throw new Error(
           `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
         );
+      if (hostPlatform() === "win32" && windowsRunHolds(row.pid, row.started) !== true)
+        throw new Error("The run's process is not running; nothing started.");
     }
     if (row.group !== row.pid)
       throw new Error(
@@ -646,7 +656,7 @@ export class LoadLine {
       !parentRow.exited &&
       (!awaitedLead ||
         hostPlatform() !== "win32" ||
-        windowsRunHolds(parentRow.pid, parentRow.started) !== false);
+        windowsRunHolds(parentRow.pid, parentRow.started) === true);
     const caller = callerAlive ? { pid: parentRow.pid, started: parentRow.started } : undefined;
     const existing = this.held.find((held) => held.pid === row.pid && held.started === row.started);
     if (existing) {

@@ -227,11 +227,10 @@ export class JobManager {
         // it starts in the background stays in after the shell ends. On
         // Windows the shell leads a job instead, numbered after it the same way.
         leading = windowsJobs
-          .lead(pid)
-          .then((started) => {
-            const groupStarted = started ?? windowsJobs.started(pid);
-            if (!groupStarted) return;
-            shellEnded = this.options.shellGroups?.add(pid, input.ownerId, groupStarted);
+          .leadOwn(pid)
+          .then((result) => {
+            if (!result) return;
+            shellEnded = this.options.shellGroups?.add(pid, input.ownerId, result.started);
             if (childExited) shellEnded?.();
           })
           .catch(() => {});

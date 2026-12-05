@@ -328,6 +328,8 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       try {
         process.kill(grandchild);
       } catch {}
+      windowsJobs.members();
+      restarted.members();
     }
     await expect
       .poll(() => (windowsJobs.members()?.has(leader) ?? false) || (restarted.members()?.has(leader) ?? false))
@@ -476,36 +478,44 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       output += chunk.toString();
     });
     const [code] = await once(child, "exit");
-    const parsed = JSON.parse(output.trim() || "null") ?? {};
-    expect({ code, ...parsed }).toMatchObject({
-      code: 0,
-      jobs: 1,
-      adoptedGrandchild: true,
-      outcome: { kind: "done", exitCode: 0, output: "started" },
-    });
-    expect(parsed.workerTableCount).toBeGreaterThan(0);
-    expect(parsed.workerNativeAttempts).toBeGreaterThanOrEqual(1);
     await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
     const left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
       pid: number;
       visible: boolean;
     };
-    console.info("Program a Pi shell left after the app exited", JSON.stringify(left));
-    expect(left.visible).toBe(false);
-    // The app has exited; a reading after that still finds the program.
-    const rows = (await readProcesses()) ?? [];
-    expect(rows.some((row) => row.pid === left.pid)).toBe(true);
-    expect(alive(left.pid)).toBe(true);
-    // A stop of the closed task's leftovers ends it.
-    const reading = await findFolderHolders([dir], { protectDescendants: false });
-    const holder =
-      reading.status === "checked"
-        ? reading.holders.find((row) => row.pid === left.pid)
-        : undefined;
-    expect(holder).toBeDefined();
-    if (!holder) return;
-    expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
-    await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
+    try {
+      const parsed = JSON.parse(output.trim() || "null") ?? {};
+      expect({ code, ...parsed }).toMatchObject({
+        code: 0,
+        jobs: 1,
+        adoptedGrandchild: true,
+        outcome: { kind: "done", exitCode: 0, output: "started" },
+      });
+      expect(parsed.workerTableCount).toBeGreaterThan(0);
+      expect(parsed.workerNativeAttempts).toBeGreaterThanOrEqual(1);
+      console.info("Program a Pi shell left after the app exited", JSON.stringify(left));
+      expect(left.visible).toBe(false);
+      // The app has exited; a reading after that still finds the program.
+      const rows = (await readProcesses()) ?? [];
+      expect(rows.some((row) => row.pid === left.pid)).toBe(true);
+      expect(alive(left.pid)).toBe(true);
+      // A stop of the closed task's leftovers ends it.
+      const reading = await findFolderHolders([dir], { protectDescendants: false });
+      const holder =
+        reading.status === "checked"
+          ? reading.holders.find((row) => row.pid === left.pid)
+          : undefined;
+      expect(holder).toBeDefined();
+      if (!holder) return;
+      expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
+      await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
+    } finally {
+      if (alive(left.pid)) {
+        try {
+          process.kill(left.pid);
+        } catch {}
+      }
+    }
   });
 
   it("finds and ends a program working in a closed task's folder", async () => {

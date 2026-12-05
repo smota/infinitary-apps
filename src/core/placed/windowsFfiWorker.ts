@@ -22,6 +22,7 @@ const WORKER_CONSTANTS = {
   PROCESS_SET_QUOTA: 0x0100,
   PROCESS_QUERY_LIMITED_INFORMATION: 0x1000,
   JOB_ACCESS: 0x0004 | 0x0001 | 0x0010,
+  JOB_PROCESS_IDS: 3,
   BASIC_INFORMATION_BYTES: 48,
   PEB_BASE: 8,
   PEB_PARAMETERS: 0x20,
@@ -67,6 +68,9 @@ function system() {
       "void * __stdcall OpenJobObjectW(uint32_t access, int32_t inherit, const char16_t *name)",
     ),
     assign: kernel32.func("int32_t __stdcall AssignProcessToJobObject(void *job, void *process)"),
+    queryJob: kernel32.func(
+      "int32_t __stdcall QueryInformationJobObject(void *job, int32_t kind, _Out_ void *info, uint32_t size, _Out_ uint32_t *returned)",
+    ),
   };
   return native;
 }
@@ -84,6 +88,15 @@ const createdBuffer = Buffer.alloc(8);
 const exitedBuffer = Buffer.alloc(8);
 const kernelBuffer = Buffer.alloc(8);
 const userBuffer = Buffer.alloc(8);
+
+function statsSnapshot() {
+  return {
+    calls: tableCalls,
+    nativeAttempts,
+    allocations: tableAllocations,
+    bufferBytes: tableBuffer.length,
+  };
+}
 
 function windowsFolder(path) {
   const plain = path.replace(/^\\\\\\\\\\?\\\\/, "");
@@ -168,6 +181,23 @@ function birthOf(proc) {
   return "win:" + createdBuffer.readBigInt64LE(0).toString();
 }
 
+function jobMembers(job) {
+  const { queryJob } = system();
+  let room = 64;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const buffer = Buffer.alloc(8 + room * 8);
+    const answered = queryJob(job, C.JOB_PROCESS_IDS, buffer, buffer.length, [0]) !== 0;
+    const assigned = buffer.readUInt32LE(0);
+    const listed = buffer.readUInt32LE(4);
+    if (answered && listed >= assigned && 8 + listed * 8 <= buffer.length) {
+      return Array.from({ length: listed }, (_, index) => Number(buffer.readBigUInt64LE(8 + index * 8)));
+    }
+    if (!answered && assigned === 0) return null;
+    room = Math.max(room * 2, assigned + 16);
+  }
+  return null;
+}
+
 function readPointer(proc, address) {
   return system().readMemory(proc, address, ptrBuffer, ptrBuffer.length, [0])
     ? ptrBuffer.readBigUInt64LE(0)
@@ -237,9 +267,6 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
   for (const row of rawRows) {
     if (row.parent <= 0) continue;
     if (row.parent === leader) {
-      // If the leader is still alive with the same birth, all its children are valid.
-      // If the leader exited after AssignProcessToJobObject succeeded at assignedAt,
-      // only children born in [leaderBirth, assignedAt] could have been created by it.
       const validDirect = leaderAlive
         ? row.created >= leaderBirth
         : row.created >= leaderBirth && row.created <= assignedAt;
@@ -265,11 +292,17 @@ function collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime) 
   return descendants;
 }
 
-function isLivingInstance(pid, expectedStarted) {
-  return (
-    withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc) === expectedStarted) ===
-    true
-  );
+function verifyDeparture(pid, expectedStarted) {
+  const probed = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => {
+    const born = birthOf(proc);
+    if (!born) return "unknown";
+    return born === expectedStarted ? "alive" : "departed";
+  });
+  if (probed === "departed") return true;
+  if (probed === "alive" || probed === "unknown") return false;
+  const fresh = queryRawTable();
+  if (!fresh) return false;
+  return !fresh.some((row) => row.pid === pid && row.started === expectedStarted);
 }
 
 function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapshot) {
@@ -284,19 +317,28 @@ function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapsho
         if (!rawRows) return "unreadable";
         targets = collectDescendants(rawRows, leader, leaderStarted, assignedAtFiletime);
       }
+      const alreadyInJob = new Set(jobMembers(job) ?? []);
+      let failed = false;
       for (const target of targets) {
+        if (alreadyInJob.has(target.pid)) continue;
         const result = withProcess(
           target.pid,
           C.PROCESS_SET_QUOTA | C.PROCESS_TERMINATE | C.PROCESS_QUERY_LIMITED_INFORMATION,
           (proc) => {
-            if (birthOf(proc) !== target.started) return "gone";
+            const born = birthOf(proc);
+            if (!born) return "unknown";
+            if (born !== target.started) return "departed";
             return nativeApi.assign(job, proc) !== 0 ? "ok" : "failed";
           },
         );
-        if (result === "failed") return "failed";
-        if (result === undefined && isLivingInstance(target.pid, target.started)) return "failed";
+        if (result === "ok" || result === "departed") continue;
+        const freshMembers = new Set(jobMembers(job) ?? []);
+        if (freshMembers.has(target.pid)) continue;
+        if (result === "failed" || result === "unknown" || !verifyDeparture(target.pid, target.started)) {
+          failed = true;
+        }
       }
-      return "adopted";
+      return failed ? "failed" : "adopted";
     } finally {
       nativeApi.closeHandle(job);
     }
@@ -305,21 +347,68 @@ function joinStarted(jobName, leader, leaderStarted, assignedAtFiletime, snapsho
   }
 }
 
+function readTableWithJobs(activeJobs) {
+  const raw = queryRawTable();
+  if (!raw) return null;
+  const rows = normalizeTable(raw);
+  if (!activeJobs || activeJobs.length === 0) {
+    return { rows, endedLeaders: [], groups: [], unreadable: false };
+  }
+  const nativeApi = system();
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  const endedLeaders = [];
+  const lists = new Map();
+  for (const jobSpec of activeJobs) {
+    const job = nativeApi.openJob(C.JOB_ACCESS, 0, jobSpec.jobName);
+    if (!job) return null;
+    try {
+      const pids = jobMembers(job);
+      if (!pids) return null;
+      if (pids.length === 0) {
+        endedLeaders.push(jobSpec.leader);
+      } else {
+        lists.set(jobSpec.leader, pids);
+      }
+    } finally {
+      nativeApi.closeHandle(job);
+    }
+  }
+  const groups = new Map();
+  for (const [leader, pids] of lists) {
+    for (const pid of pids) {
+      const before = groups.get(pid);
+      if (!before || pids.length <= before.size) groups.set(pid, { leader, size: pids.length });
+    }
+  }
+  const verifiedGroups = [];
+  for (const [pid, { leader }] of groups) {
+    const row = byPid.get(pid);
+    if (!row || !row.started) continue;
+    const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
+    if (held === undefined) {
+      // Unreadable birth could be an exited process or access failure; verify via fresh table or fail unreadable.
+      const fresh = queryRawTable();
+      if (!fresh) return null;
+      if (fresh.some((candidate) => candidate.pid === pid && candidate.started === row.started)) {
+        return null;
+      }
+      continue;
+    }
+    if (held !== row.started) continue;
+    verifiedGroups.push([pid, leader]);
+  }
+  return { rows, endedLeaders, groups: verifiedGroups, unreadable: false };
+}
+
 parentPort.on("message", (msg) => {
   try {
     if (msg.type === "table") {
       const raw = queryRawTable();
       const rows = raw ? normalizeTable(raw) : null;
-      parentPort.postMessage({
-        id: msg.id,
-        value: rows,
-        stats: {
-          calls: tableCalls,
-          nativeAttempts,
-          allocations: tableAllocations,
-          bufferBytes: tableBuffer.length,
-        },
-      });
+      parentPort.postMessage({ id: msg.id, value: rows, stats: statsSnapshot() });
+    } else if (msg.type === "tableWithJobs") {
+      const result = readTableWithJobs(msg.activeJobs);
+      parentPort.postMessage({ id: msg.id, value: result, stats: statsSnapshot() });
     } else if (msg.type === "places") {
       parentPort.postMessage({ id: msg.id, value: readPlaces(msg.pids, msg.image) });
     } else if (msg.type === "joinStarted") {
@@ -330,7 +419,7 @@ parentPort.on("message", (msg) => {
         msg.assignedAtFiletime,
         msg.descendants,
       );
-      parentPort.postMessage({ id: msg.id, value: status });
+      parentPort.postMessage({ id: msg.id, value: status, stats: statsSnapshot() });
     }
   } catch {
     parentPort.postMessage({ id: msg.id, value: null });
@@ -340,9 +429,16 @@ parentPort.on("message", (msg) => {
 
 export type DescendantTarget = { pid: number; started: string };
 export type JoinStartedStatus = "adopted" | "failed" | "unreadable";
+export type ActiveJobSpec = { leader: number; jobName: string; started: string };
+export type TableWithJobsResult = {
+  rows: ProcessReading[];
+  endedLeaders: number[];
+  groups: [number, number][];
+};
 
 type WorkerRequestBody =
   | { type: "table" }
+  | { type: "tableWithJobs"; activeJobs: ActiveJobSpec[] }
   | { type: "places"; pids: number[]; image: boolean }
   | {
       type: "joinStarted";
@@ -367,7 +463,6 @@ function resolveKoffiPath(): string | undefined {
     try {
       return req.resolve("koffi");
     } catch {
-      // Bundled stand-in entries outside the worktree rewrite only static `koffi` imports.
       for (const entry of Object.values(req.cache)) {
         if (entry?.exports === koffi && entry.filename) return entry.filename;
       }
@@ -389,7 +484,7 @@ const MAX_HUNG_WORKERS = 2;
 
 /**
  * Single persistent, lazy-started worker thread for Windows FFI queries.
- * Requests run FIFO with enqueue-bound waits, bounded hung-worker replacement, and unref'd idle lifetime.
+ * Requests run FIFO with enqueue-bound waits, bounded hung-worker recovery, and unref'd idle lifetime.
  */
 export class WindowsFfiWorkerClient {
   private worker: Worker | undefined;
@@ -486,11 +581,20 @@ export class WindowsFfiWorkerClient {
             if (hung) {
               hung.unref();
               this.hungWorkers += 1;
+              let released = false;
+              const releaseSlot = () => {
+                if (released) return;
+                released = true;
+                this.hungWorkers = Math.max(0, this.hungWorkers - 1);
+              };
+              const slotGuard = setTimeout(releaseSlot, this.timeoutMs);
+              slotGuard.unref?.();
               void hung
                 .terminate()
                 .catch(() => undefined)
                 .finally(() => {
-                  this.hungWorkers = Math.max(0, this.hungWorkers - 1);
+                  clearTimeout(slotGuard);
+                  releaseSlot();
                 });
             }
             resolve(null as T);
@@ -513,6 +617,10 @@ export class WindowsFfiWorkerClient {
 
   readTable(): Promise<ProcessReading[] | null> {
     return this.enqueue<ProcessReading[] | null>({ type: "table" });
+  }
+
+  readTableWithJobs(activeJobs: ActiveJobSpec[]): Promise<TableWithJobsResult | null> {
+    return this.enqueue<TableWithJobsResult | null>({ type: "tableWithJobs", activeJobs });
   }
 
   async readPlaces(
