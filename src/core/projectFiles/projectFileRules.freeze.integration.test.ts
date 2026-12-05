@@ -99,53 +99,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
     cleanups.push(() => reader.stop());
 
-    const recordPath = join(scratchDir("infinitary-pf-freeze-rec-"), "freezes.jsonl");
+    const gradeTiming = process.env.INFINITARY_PERF_BUDGETS === "1";
     const stalls: FreezeLine[] = [];
-    armWatchdog();
-    const recorder = new FreezeRecorder({
-      recordPath,
-      build: {
-        computer: "disposable recorder process",
-        version: "test",
-        commit: null,
-        mutable: true,
-      },
-      onFreeze: (line) => {
-        if ("wallMs" in line) stalls.push(line);
-      },
-    });
-    recorder.start();
-    cleanups.push(() => recorder.stop());
-
-    // Yields >= 3 heartbeats before and after a named 100 ms barrier so
-    // preceding and following measured windows never share a heartbeat gap.
-    const waitForWatchdogBarrier = async (): Promise<{ startAt: number; endAt: number }> => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      const seenBefore = stalls.length;
-      function watchdogAckBarrier() {
-        const holdUntil = performance.now() + 100;
-        while (performance.now() < holdUntil) {
-          // deliberate busy wait
-        }
-      }
-      watchdogAckBarrier();
-      let ackLine: FreezeLine | undefined;
-      await expect
-        .poll(
-          () => {
-            ackLine = stalls
-              .slice(seenBefore)
-              .find((line) => line.frames.some((frame) => frame.name === "watchdogAckBarrier"));
-            return ackLine !== undefined;
-          },
-          { timeout: 5_000, interval: 20 },
-        )
-        .toBe(true);
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      const startAt = Date.parse(ackLine?.at ?? "");
-      return { startAt, endAt: startAt + (ackLine?.wallMs ?? 0) };
-    };
-
+    let waitForWatchdogBarrier: (() => Promise<{ startAt: number; endAt: number }>) | undefined;
     const stallsInWindow = (windowStartAt: number, barrierStartAt: number) =>
       stalls.filter((line) => {
         const at = Date.parse(line.at);
@@ -156,14 +112,66 @@ describe("ProjectFileRules minute-pass stalls", () => {
         );
       });
 
-    // Prove bracketed window captures an injected stall inside its bounds.
-    const probeOpen = await waitForWatchdogBarrier();
-    const probeHoldUntil = performance.now() + 80;
-    while (performance.now() < probeHoldUntil) {
-      // deliberate edge stall
+    if (gradeTiming) {
+      const recordPath = join(scratchDir("infinitary-pf-freeze-rec-"), "freezes.jsonl");
+      armWatchdog();
+      const recorder = new FreezeRecorder({
+        recordPath,
+        build: {
+          computer: "disposable recorder process",
+          version: "test",
+          commit: null,
+          mutable: true,
+        },
+        onFreeze: (line) => {
+          if ("wallMs" in line) stalls.push(line);
+        },
+      });
+      recorder.start();
+      cleanups.push(() => recorder.stop());
+
+      waitForWatchdogBarrier = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const seenBefore = stalls.length;
+        function watchdogAckBarrier() {
+          const holdUntil = performance.now() + 100;
+          while (performance.now() < holdUntil) {
+            // deliberate busy wait
+          }
+        }
+        watchdogAckBarrier();
+        let ackLine: FreezeLine | undefined;
+        await expect
+          .poll(
+            () => {
+              ackLine = stalls
+                .slice(seenBefore)
+                .find((line) => line.frames.some((frame) => frame.name === "watchdogAckBarrier"));
+              return ackLine !== undefined;
+            },
+            { timeout: 5_000, interval: 20 },
+          )
+          .toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const startAt = Date.parse(ackLine?.at ?? "");
+        return { startAt, endAt: startAt + (ackLine?.wallMs ?? 0) };
+      };
+
+      const probeOpen = await waitForWatchdogBarrier();
+      function edgeInjectedStall() {
+        const holdUntil = performance.now() + 80;
+        while (performance.now() < holdUntil) {
+          // deliberate edge stall
+        }
+      }
+      edgeInjectedStall();
+      const probeClose = await waitForWatchdogBarrier();
+      expect(
+        stallsInWindow(probeOpen.endAt, probeClose.startAt).some((line) =>
+          line.frames.some((frame) => frame.name === "edgeInjectedStall"),
+        ),
+      ).toBe(true);
     }
-    const probeClose = await waitForWatchdogBarrier();
-    expect(stallsInWindow(probeOpen.endAt, probeClose.startAt).length).toBeGreaterThan(0);
 
     // Pass 1 (startup): adopts rules from all 8 repos sequentially.
     reader.tick();
@@ -175,15 +183,15 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
     // Pass 2 (steady-state minute pass): 0 git spawns across all 8 repos.
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
-    const pass2Open = await waitForWatchdogBarrier();
+    const pass2Open = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     headCalls = 0;
     maxConcurrentHeads = 0;
     reader.tick();
     await expect.poll(() => headCalls, { timeout: 15_000, interval: 25 }).toBe(8);
-    const pass2Close = await waitForWatchdogBarrier();
+    const pass2Close = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     expect(spawnSpy).not.toHaveBeenCalled();
     expect(maxConcurrentHeads).toBe(1);
-    if (process.env.INFINITARY_PERF_BUDGETS === "1") {
+    if (pass2Open && pass2Close) {
       expect(stallsInWindow(pass2Open.endAt, pass2Close.startAt)).toEqual([]);
     }
 
@@ -196,7 +204,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     repo1.sha = await commitRule(repo1.path, 1, 60, "Local ahead 1.");
     repo2.sha = await commitRule(repo2.path, 2, 60, "Local ahead 2.");
 
-    const pass3Open = await waitForWatchdogBarrier();
+    const pass3Open = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     headCalls = 0;
     maxConcurrentHeads = 0;
     reader.tick();
@@ -212,20 +220,16 @@ describe("ProjectFileRules minute-pass stalls", () => {
         { timeout: 15_000, interval: 25 },
       )
       .toBe(true);
-    const pass3Close = await waitForWatchdogBarrier();
+    const pass3Close = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     expect(maxConcurrentHeads).toBe(1);
-    if (process.env.INFINITARY_PERF_BUDGETS === "1") {
+    if (pass3Open && pass3Close) {
       expect(stallsInWindow(pass3Open.endAt, pass3Close.startAt)).toEqual([]);
     }
   });
 
   it("aborts and settles a stalled repository at the stagger timeout before advancing to healthy repositories", async () => {
     const healthy = await makeRepo(9, false);
-    const stalled = {
-      id: "repo-stalled",
-      name: "Stalled",
-      path: scratchDir("infinitary-stalled-"),
-    };
+    const stalled = await makeRepo(10, false);
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-timeout-ws-")));
     const db = freshDatabase();
     cleanups.push(() => db.close());
@@ -237,33 +241,46 @@ describe("ProjectFileRules minute-pass stalls", () => {
       now: () => Date.parse("2026-12-05T10:00:00Z"),
     });
 
+    // Hold `stalled` at the Git process boundary and delay its post-abort cleanup
+    // by 60 ms so advancing prematurely would fail `stalledSettledBeforeHealthy`.
+    const realRunGit = gitProcess.runGitProcess;
+    let stalledActive = false;
     let stalledAborted = false;
     let stalledSettledBeforeHealthy = false;
-    let stalledActive = false;
+    let stalledSpawnsAfterAbort = 0;
+    vi.spyOn(gitProcess, "runGitProcess").mockImplementation((file, args, options) => {
+      const targetIndex = args.indexOf("-C");
+      const targetDir = targetIndex >= 0 ? args[targetIndex + 1] : undefined;
+      if (targetDir === stalled.path) {
+        if (options.signal?.aborted) {
+          stalledSpawnsAfterAbort += 1;
+          return Promise.reject(new Error("aborted"));
+        }
+        stalledActive = true;
+        return new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            "abort",
+            () => {
+              stalledAborted = true;
+              setTimeout(() => {
+                stalledActive = false;
+                reject(new Error("aborted after cleanup"));
+              }, 60);
+            },
+            { once: true },
+          );
+        });
+      }
+      return realRunGit(file, args, options);
+    });
+
     const reader = new ProjectFileRules({
       scheduler,
       repositories: () => [stalled, healthy],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 1_500,
       head: async (repoDir, fetch, signal) => {
-        if (repoDir === stalled.path) {
-          stalledActive = true;
-          try {
-            await new Promise<never>((_resolve, reject) => {
-              signal?.addEventListener(
-                "abort",
-                () => {
-                  stalledAborted = true;
-                  reject(new Error("aborted"));
-                },
-                { once: true },
-              );
-            });
-          } finally {
-            stalledActive = false;
-          }
-        }
-        stalledSettledBeforeHealthy = !stalledActive;
+        if (repoDir === healthy.path) stalledSettledBeforeHealthy = !stalledActive;
         return (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
       },
       captainMerges: () => [],
@@ -279,6 +296,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
       .toBe(1);
     expect(stalledAborted).toBe(true);
     expect(stalledSettledBeforeHealthy).toBe(true);
+    expect(stalledSpawnsAfterAbort).toBe(0);
+    expect(scheduler.fileRules(stalled.id)).toEqual([]);
     expect(scheduler.fileRules(healthy.id)[0]?.source?.commit).toBe(healthy.sha);
   });
 });

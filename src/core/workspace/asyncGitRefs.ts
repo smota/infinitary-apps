@@ -12,9 +12,15 @@ const MAX_SYMREF_DEPTH = 5;
 /** Bound packed-refs parsing so large files defer to Git off the fast path. */
 export const MAX_PACKED_REFS_BYTES = 256 * 1024;
 
+export type VerifiedObjectEntry = {
+  objectsKey: string;
+  /** Whether the OID existed as a loose object when verified, so deleting it invalidates the entry. */
+  looseExists: boolean;
+};
+
 export type VerifiedObjectStore = {
   objectsKey: string;
-  oids: ReadonlySet<string>;
+  oids: ReadonlyMap<string, boolean>;
 };
 
 /**
@@ -29,22 +35,24 @@ export async function tryResolveDispatchBaseFast(
   repo: string,
   remoteName: string,
   verifiedStore?: VerifiedObjectStore,
+  signal?: AbortSignal,
 ): Promise<DispatchBase | undefined> {
+  if (signal?.aborted) throw signal.reason;
   const layout = await readGitLayout(repo);
-  if (!layout) return undefined;
+  if (!layout || signal?.aborted) return undefined;
 
   if (verifiedStore) {
     const objectsKey = await readObjectStoreKey(layout.commonDir);
-    if (!objectsKey || objectsKey !== verifiedStore.objectsKey) return undefined;
+    if (!objectsKey || objectsKey !== verifiedStore.objectsKey || signal?.aborted) return undefined;
   }
 
   const config = await readTextStrict(join(layout.commonDir, "config"));
-  if (config === null || config === undefined) return undefined;
+  if (config === null || config === undefined || signal?.aborted) return undefined;
   if (INCLUDE_SECTION_PATTERN.test(config) || REFTABLE_CONFIG_PATTERN.test(config)) {
     return undefined;
   }
   const reftable = await exists(join(layout.commonDir, "reftable"));
-  if (reftable !== false) return undefined;
+  if (reftable !== false || signal?.aborted) return undefined;
 
   // Only fast-path when `remoteName` is explicitly declared in this repo's
   // config; missing sections may still be defined via `[remote.name]` or
@@ -54,35 +62,55 @@ export async function tryResolveDispatchBaseFast(
 
   const refs = createRefReader(layout.gitDir, layout.commonDir);
   const name = await resolveDefaultBranchName(refs);
-  if (name === undefined) return undefined;
+  if (name === undefined || signal?.aborted) return undefined;
 
   const [local, remote] = await Promise.all([
     refs.resolveCommitRef(`refs/heads/${name}`),
     refs.resolveCommitRef(`refs/remotes/${remoteName}/${name}`),
   ]);
-  if (local === undefined || remote === undefined) return undefined;
+  if (local === undefined || remote === undefined || signal?.aborted) return undefined;
 
   // When local === remote (or local is absent), localAhead is false without
   // checking pushurl or running `git merge-base --is-ancestor`.
   if (remote !== null && (local === null || local === remote)) {
-    if (verifiedStore && !verifiedStore.oids.has(remote)) return undefined;
+    if (verifiedStore) {
+      const wasLoose = verifiedStore.oids.get(remote);
+      if (wasLoose === undefined) return undefined;
+      if (wasLoose && (await hasLooseObject(layout.commonDir, remote)) !== true) return undefined;
+    }
     return { sha: remote, ref: `${remoteName}/${name}`, fetch: "none" };
   }
   if (remote === null && local !== null) {
-    if (verifiedStore && !verifiedStore.oids.has(local)) return undefined;
+    if (verifiedStore) {
+      const wasLoose = verifiedStore.oids.get(local);
+      if (wasLoose === undefined) return undefined;
+      if (wasLoose && (await hasLooseObject(layout.commonDir, local)) !== true) return undefined;
+    }
     return { sha: local, ref: name, fetch: "none" };
   }
   return undefined;
 }
 
 /**
- * Fingerprint `commonDir/objects` and `objects/pack` so replacing a checkout
- * or modifying/removing packfiles invalidates cached OIDs; repositories with
- * `objects/info/alternates` defer to Git.
+ * Snapshot `commonDir/objects`, `objects/pack`, and whether `oid` exists as a
+ * loose object so deleting a loose commit or modifying/repacking packfiles
+ * invalidates cached OIDs; repositories with `objects/info/alternates` defer to Git.
  */
-export async function readRepoObjectStoreKey(repo: string): Promise<string | undefined> {
+export async function readRepoObjectStoreSnapshot(
+  repo: string,
+  oid: string,
+): Promise<VerifiedObjectEntry | undefined> {
   const layout = await readGitLayout(repo);
-  return layout ? readObjectStoreKey(layout.commonDir) : undefined;
+  if (!layout) return undefined;
+  const objectsKey = await readObjectStoreKey(layout.commonDir);
+  if (!objectsKey) return undefined;
+  const looseExists = await hasLooseObject(layout.commonDir, oid);
+  if (looseExists === undefined) return undefined;
+  return { objectsKey, looseExists };
+}
+
+async function hasLooseObject(commonDir: string, oid: string): Promise<boolean | undefined> {
+  return exists(join(commonDir, "objects", oid.slice(0, 2), oid.slice(2)));
 }
 
 async function readObjectStoreKey(commonDir: string): Promise<string | undefined> {
@@ -145,7 +173,11 @@ function isValidRefTarget(target: string): boolean {
   return target
     .split("/")
     .every(
-      (segment) => segment.length > 0 && !segment.startsWith(".") && !segment.endsWith(".lock"),
+      (segment) =>
+        segment.length > 0 &&
+        !segment.startsWith(".") &&
+        !segment.endsWith(".") &&
+        !segment.endsWith(".lock"),
     );
 }
 
@@ -280,6 +312,8 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
     const collisions = await Promise.all([
       refs.resolveCommitRef(`refs/tags/${branch}`),
       refs.resolveCommitRef(`refs/${branch}`),
+      refs.resolveSymbolicRef(`refs/remotes/${branch}`),
+      refs.resolveCommitRef(`refs/remotes/${branch}`),
       refs.resolveSymbolicRef(`refs/remotes/${branch}/HEAD`),
       refs.resolveCommitRef(`refs/remotes/${branch}/HEAD`),
     ]);

@@ -1,11 +1,11 @@
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
 import { appPathsFor } from "../paths";
 import {
   MAX_PACKED_REFS_BYTES,
-  readRepoObjectStoreKey,
+  readRepoObjectStoreSnapshot,
   tryResolveDispatchBaseFast,
 } from "./asyncGitRefs";
 import { git } from "./git";
@@ -89,6 +89,18 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     spawnSpy.mockClear();
     await workspace.dispatchBase(secondClone, "origin", { fetch: false });
     expect(spawnSpy).toHaveBeenCalled();
+
+    // Disappearing warmed loose object: deleting the loose commit invalidates the cache and defers to Git.
+    const { clone: looseRepo, sha: looseSha } = await initRemoteAndClone("main");
+    expect(await workspace.dispatchBase(looseRepo, "origin", { fetch: false })).toEqual({
+      sha: looseSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    rmSync(join(looseRepo, ".git", "objects", looseSha.slice(0, 2), looseSha.slice(2)), {
+      force: true,
+    });
+    await expect(workspace.dispatchBase(looseRepo, "origin", { fetch: false })).rejects.toThrow();
 
     // Object-store invalidation: repacking objects/pack re-verifies via Git.
     await git(secondClone, ["repack", "-adq"]);
@@ -256,34 +268,41 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Invalid symbolic ref targets (traversal, dot-prefixed, intermediate .lock) defer to git
+    // Invalid symbolic ref targets (dot-prefixed, trailing dot, intermediate .lock)
+    // point to real commit files so only the early target validator rejects them.
     const { clone: badTarget, sha: badTargetSha } = await initRemoteAndClone("main");
-    const badTargetKey = await readRepoObjectStoreKey(badTarget);
-    if (!badTargetKey) throw new Error("Expected object store key");
-    for (const invalidTarget of ["../../HEAD", "refs/heads/.hidden", "refs/heads/foo.lock/bar"]) {
+    const badSnap = await readRepoObjectStoreSnapshot(badTarget, badTargetSha);
+    if (!badSnap) throw new Error("Expected object store snapshot");
+    const badStore = {
+      objectsKey: badSnap.objectsKey,
+      oids: new Map([[badTargetSha, badSnap.looseExists]]),
+    };
+    for (const invalidTarget of [
+      "refs/remotes/origin/.hidden",
+      "refs/remotes/origin/trailing.",
+      "refs/remotes/origin/foo.lock/bar",
+    ]) {
+      const targetFile = join(badTarget, ".git", ...invalidTarget.split("/"));
+      mkdirSync(join(targetFile, ".."), { recursive: true });
+      writeFileSync(targetFile, `${badTargetSha}\n`);
       writeFileSync(
         join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
         `ref: ${invalidTarget}\n`,
       );
-      expect(
-        await tryResolveDispatchBaseFast(badTarget, "origin", {
-          objectsKey: badTargetKey,
-          oids: new Set([badTargetSha]),
-        }),
-      ).toBeUndefined();
+      expect(await tryResolveDispatchBaseFast(badTarget, "origin", badStore)).toBeUndefined();
     }
 
     // Corrupt/invalid loose ref must not fall back to stale packed-refs
     const { clone: stalePack, sha: staleSha } = await initRemoteAndClone("main");
     await git(stalePack, ["pack-refs", "--all"]);
-    const staleKey = await readRepoObjectStoreKey(stalePack);
-    if (!staleKey) throw new Error("Expected object store key");
+    const staleSnap = await readRepoObjectStoreSnapshot(stalePack, staleSha);
+    if (!staleSnap) throw new Error("Expected object store snapshot");
     mkdirSync(join(stalePack, ".git", "refs", "heads"), { recursive: true });
     writeFileSync(join(stalePack, ".git", "refs", "heads", "main"), "not-a-valid-sha\n");
     expect(
       await tryResolveDispatchBaseFast(stalePack, "origin", {
-        objectsKey: staleKey,
-        oids: new Set([staleSha]),
+        objectsKey: staleSnap.objectsKey,
+        oids: new Map([[staleSha, staleSnap.looseExists]]),
       }),
     ).toBeUndefined();
 

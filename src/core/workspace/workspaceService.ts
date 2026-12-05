@@ -19,7 +19,7 @@ import type { AppPaths } from "../paths";
 import { projectFolderChanges } from "../projectFiles/readFolder";
 import { atUtilityQos } from "../utilityQos";
 import {
-  readRepoObjectStoreKey,
+  readRepoObjectStoreSnapshot,
   tryResolveDispatchBaseFast,
   type VerifiedObjectStore,
 } from "./asyncGitRefs";
@@ -293,7 +293,10 @@ export class WorkspaceService {
   /** Serialize refreshes targeting the same main checkout. */
   private readonly refreshQueues = new Map<string, Promise<unknown>>();
   /** Per-repository commit OIDs already verified via Git `^{commit}`, keyed with their object-store fingerprint. */
-  private readonly verifiedCommits = new Map<string, { objectsKey: string; oids: Set<string> }>();
+  private readonly verifiedCommits = new Map<
+    string,
+    { objectsKey: string; oids: Map<string, boolean> }
+  >();
   /** One fetch from `origin` at a time per repository (`fetchDefaultBranch`). */
   private readonly fetchQueues = new Map<string, Promise<unknown>>();
 
@@ -809,22 +812,23 @@ export class WorkspaceService {
   ): Promise<DispatchBase> {
     if (!fetchFirst) {
       const entry = this.verifiedCommits.get(repo);
-      const verified: VerifiedObjectStore = entry ?? { objectsKey: "", oids: new Set() };
-      const fast = await tryResolveDispatchBaseFast(repo, remoteName, verified);
+      const verified: VerifiedObjectStore = entry ?? { objectsKey: "", oids: new Map() };
+      const fast = await tryResolveDispatchBaseFast(repo, remoteName, verified, signal);
       if (fast) return fast;
     }
     const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst, signal);
-    const objectsKey = await readRepoObjectStoreKey(repo);
-    if (objectsKey) {
+    const oid = result.sha.toLowerCase();
+    const snapshot = await readRepoObjectStoreSnapshot(repo, oid);
+    if (snapshot) {
       if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
       let known = this.verifiedCommits.get(repo);
-      if (!known || known.objectsKey !== objectsKey) {
-        known = { objectsKey, oids: new Set<string>() };
+      if (!known || known.objectsKey !== snapshot.objectsKey) {
+        known = { objectsKey: snapshot.objectsKey, oids: new Map<string, boolean>() };
         this.verifiedCommits.set(repo, known);
       } else if (known.oids.size >= 20) {
         known.oids.clear();
       }
-      known.oids.add(result.sha.toLowerCase());
+      known.oids.set(oid, snapshot.looseExists);
     }
     return result;
   }

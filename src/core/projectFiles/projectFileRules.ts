@@ -161,6 +161,8 @@ export class ProjectFileRules {
         const repoId = next.value;
         this.staggerPending.delete(repoId);
         if (!this.options.repositories().some((repo) => repo.id === repoId)) continue;
+        // Skip repositories that already have an active read (e.g. due-rule fetch or Apply).
+        if (this.readings.get(repoId)?.running) continue;
         // Abort and settle timed-out background work before advancing so slow
         // checkouts cannot resume and overlap with later repositories.
         const controller = new AbortController();
@@ -354,6 +356,7 @@ export class ProjectFileRules {
         continue;
       }
       try {
+        if (signal?.aborted) return;
         if (!record) {
           this.options.scheduler.adoptFileRule({ repoId, key, commit: head }, rule, project?.id);
         } else if (record.state === "draft" || sameText(record, rule)) {
@@ -369,15 +372,19 @@ export class ProjectFileRules {
             signal,
           )
         ) {
+          if (signal?.aborted) return;
           this.options.scheduler.applyFileRule(record.id, rule, head, { captain: true });
         } else {
+          if (signal?.aborted) return;
           pending.set(key, { commit: head, rule });
         }
-      } catch {
+      } catch (caught) {
+        if (signal?.aborted) throw caught;
         faults.push({ kind: "invalid", path: rule.paths[0], field: "when" });
       }
     }
     for (const key of keys) {
+      if (signal?.aborted) return;
       const record = current(key);
       if (!record || folder.rules.has(key)) continue;
       if (record.state === "draft") this.options.scheduler.retireFileRule(record.id);
@@ -390,9 +397,13 @@ export class ProjectFileRules {
           approved,
           signal,
         )
-      )
+      ) {
+        if (signal?.aborted) return;
         this.options.scheduler.retireFileRule(record.id);
-      else pending.set(key, { commit: head, removed: true });
+      } else {
+        if (signal?.aborted) return;
+        pending.set(key, { commit: head, removed: true });
+      }
     }
     const settingsPending = await this.settingsAt(
       repoId,
