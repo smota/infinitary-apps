@@ -197,12 +197,17 @@ try {
   const checkJobs = new WindowsJobs();
   adoptedGrandchild = Boolean(preStarted && checkJobs.adopt(preChild.pid, preStarted) && checkJobs.members()?.get(preChild.pid)?.includes(preGrand));
 } finally {
-  if (preGrand > 0 && preGrandStarted) {
-    if (terminateWindowsRun(preGrand, preGrandStarted) === "refused") {
-      throw new Error("standInApp failed to terminate preGrand");
+  let stopRefused = false;
+  try {
+    if (preGrand > 0 && preGrandStarted) {
+      if (terminateWindowsRun(preGrand, preGrandStarted) === "refused") {
+        stopRefused = true;
+      }
     }
+  } finally {
+    try { preChild.kill(); } catch {}
   }
-  try { preChild.kill(); } catch {}
+  if (stopRefused) throw new Error("standInApp failed to terminate preGrand");
 }
 console.log(JSON.stringify({
   outcome,
@@ -352,6 +357,8 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     let grandchild = 0;
     let grandchildBirth = "";
     let started: string | undefined;
+    let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
+    let grandStillHolds: boolean | null = null;
     try {
       const [grandRaw, grandBirth] = (await first).split(" ");
       grandchild = Number(grandRaw);
@@ -365,31 +372,41 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
-      if (grandchild > 0 && grandchildBirth) {
-        expect(["sent", "gone"]).toContain(terminateWindowsRun(grandchild, grandchildBirth));
-        await expect.poll(() => windowsRunHolds(grandchild, grandchildBirth)).not.toBe(true);
+      try {
+        if (grandchild > 0 && grandchildBirth) {
+          stopOutcome = terminateWindowsRun(grandchild, grandchildBirth);
+          await expect
+            .poll(() => (alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false))
+            .toBe(false);
+          grandStillHolds = alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false;
+        }
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill();
+          } catch {}
+          await Promise.race([leaderExited, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+        }
+        await expect
+          .poll(
+            () => {
+              const firstMembers = windowsJobs.members();
+              const secondMembers = restarted.members();
+              return (
+                firstMembers !== null &&
+                secondMembers !== null &&
+                !firstMembers.has(leader) &&
+                !secondMembers.has(leader)
+              );
+            },
+            { timeout: 10_000 },
+          )
+          .toBe(true);
       }
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill();
-        } catch {}
-        await Promise.race([leaderExited, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      if (stopOutcome !== undefined) {
+        expect(["sent", "gone"]).toContain(stopOutcome);
+        expect(grandStillHolds).toBe(false);
       }
-      await expect
-        .poll(
-          () => {
-            const firstMembers = windowsJobs.members();
-            const secondMembers = restarted.members();
-            return (
-              firstMembers !== null &&
-              secondMembers !== null &&
-              !firstMembers.has(leader) &&
-              !secondMembers.has(leader)
-            );
-          },
-          { timeout: 10_000 },
-        )
-        .toBe(true);
     }
     expect(new WindowsJobs().adopt(leader, started ?? "")).toBe(false);
   });
@@ -569,10 +586,18 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
     } finally {
       if (left.started) {
+        let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
         if (alive(left.pid)) {
-          expect(["sent", "gone"]).toContain(terminateWindowsRun(left.pid, left.started));
+          stopOutcome = terminateWindowsRun(left.pid, left.started);
         }
-        await expect.poll(() => windowsRunHolds(left.pid, left.started)).not.toBe(true);
+        await expect
+          .poll(() => (alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false))
+          .toBe(false);
+        const stillHolding = alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false;
+        if (stopOutcome !== undefined) {
+          expect(["sent", "gone"]).toContain(stopOutcome);
+        }
+        expect(stillHolding).toBe(false);
       }
     }
   });
