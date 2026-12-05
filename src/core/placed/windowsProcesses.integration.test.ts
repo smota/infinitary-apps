@@ -113,6 +113,23 @@ async function listen(
   };
 }
 
+/** Closes an owner listener, ends connected fixture sockets, and returns whether all drained within the bound. */
+async function closeOwnerSockets(
+  server: { close: () => void },
+  sockets: Set<Socket>,
+  timeoutMs = 2_000,
+): Promise<boolean> {
+  server.close();
+  for (const socket of sockets) socket.end();
+  const deadline = Date.now() + timeoutMs;
+  while (sockets.size > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const drained = sockets.size === 0;
+  for (const socket of sockets) socket.destroy();
+  return drained;
+}
+
 const HOLD = "process.stdin.resume();process.stdin.on('end',()=>process.exit(0));";
 const connect = (port: number) =>
   `const s=require('node:net').connect(${port},'127.0.0.1',()=>console.log(process.pid));s.on('close',()=>process.exit(0));s.on('error',()=>process.exit(0));`;
@@ -402,6 +419,8 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
+      let ownerDrained = true;
+      let leaderTimedOut = false;
       try {
         if (grandchild > 0 && grandchildBirth) {
           stopOutcome = terminateWindowsRun(grandchild, grandchildBirth);
@@ -411,36 +430,45 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
           grandStillHolds = alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false;
         }
       } finally {
-        server.close();
-        for (const socket of sockets) socket.destroy();
-        await expect.poll(() => sockets.size, { timeout: 2_000 }).toBe(0);
-        if (child.exitCode === null && child.signalCode === null) {
+        try {
+          ownerDrained = await closeOwnerSockets(server, sockets);
+        } finally {
           try {
-            child.kill();
-          } catch {}
-          await Promise.race([
-            leaderExited,
-            new Promise((_, reject) =>
-              setTimeout(() => reject(new Error("leader did not exit during cleanup")), 2_000),
-            ),
-          ]);
+            if (child.exitCode === null && child.signalCode === null) {
+              try {
+                child.kill();
+              } catch {}
+              await Promise.race([
+                leaderExited,
+                new Promise<void>((resolve) =>
+                  setTimeout(() => {
+                    leaderTimedOut = true;
+                    resolve();
+                  }, 2_000),
+                ),
+              ]);
+            }
+          } finally {
+            await expect
+              .poll(
+                () => {
+                  const firstMembers = windowsJobs.members();
+                  const secondMembers = restarted.members();
+                  return (
+                    firstMembers !== null &&
+                    secondMembers !== null &&
+                    !firstMembers.has(leader) &&
+                    !secondMembers.has(leader)
+                  );
+                },
+                { timeout: 10_000 },
+              )
+              .toBe(true);
+          }
         }
-        await expect
-          .poll(
-            () => {
-              const firstMembers = windowsJobs.members();
-              const secondMembers = restarted.members();
-              return (
-                firstMembers !== null &&
-                secondMembers !== null &&
-                !firstMembers.has(leader) &&
-                !secondMembers.has(leader)
-              );
-            },
-            { timeout: 10_000 },
-          )
-          .toBe(true);
       }
+      expect(ownerDrained).toBe(true);
+      expect(leaderTimedOut).toBe(false);
       if (stopOutcome !== undefined) {
         expect(["sent", "gone"]).toContain(stopOutcome);
         expect(grandStillHolds).toBe(false);
@@ -585,7 +613,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const grandScript = join(dir, "grand.js");
     writeFileSync(
       grandScript,
-      `const os=require('node:net').connect(${grandOwner.port},'127.0.0.1');os.on('close',()=>process.exit(0));os.on('error',()=>process.exit(0));
+      `const os=require('node:net').connect(${grandOwner.port},'127.0.0.1');os.on('end',()=>process.exit(0));os.on('close',()=>process.exit(0));os.on('error',()=>process.exit(0));
 const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');
 const c=Buffer.alloc(8);
 if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8))) process.exit(1);
@@ -623,7 +651,9 @@ process.exit(0);
       expect(inAnyJob).toBe(true);
       closed = true;
       shellGroups.forgetClosed(["task"]);
-      expect(shellGroups.jobsForClose("task").length).toBeGreaterThan(0);
+      const taskJobs = shellGroups.jobsForClose("task");
+      expect(taskJobs.length).toBeGreaterThan(0);
+      expect(members?.get(taskJobs[0].group)).toContain(grand.pid);
       const folderOnly = await findFolderHolders([dir], { protectDescendants: false });
       expect(folderOnly.status).toBe("checked");
       if (folderOnly.status === "checked") {
@@ -645,9 +675,9 @@ process.exit(0);
       expect(shellGroups.jobsForClose("task")).toEqual([]);
       await expect.poll(() => alive(grand?.pid ?? 0), { timeout: 10_000 }).toBe(false);
     } finally {
+      let ownerDrained = true;
       try {
-        grandOwner.close();
-        for (const socket of grandOwnerSockets) socket.destroy();
+        ownerDrained = await closeOwnerSockets(grandOwner, grandOwnerSockets);
       } finally {
         if (grand?.started) {
           if (alive(grand.pid)) terminateWindowsRun(grand.pid, grand.started);
@@ -656,6 +686,7 @@ process.exit(0);
             .toBe(false);
         }
       }
+      expect(ownerDrained).toBe(true);
     }
   });
 
@@ -763,9 +794,9 @@ process.exit(0);
       expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
       await expect.poll(() => alive(left?.pid ?? 0), { timeout: 30_000 }).toBe(false);
     } finally {
+      let ownerDrained = true;
       try {
-        probeOwner.close();
-        for (const socket of probeSockets) socket.destroy();
+        ownerDrained = await closeOwnerSockets(probeOwner, probeSockets);
       } finally {
         if (left?.started) {
           let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
@@ -782,6 +813,7 @@ process.exit(0);
           expect(stillHolding).toBe(false);
         }
       }
+      expect(ownerDrained).toBe(true);
     }
   });
 
@@ -833,6 +865,7 @@ process.exit(0);
     const stalledPids: number[] = [];
     const exitedPids: number[] = [];
     const spawnedChildren: ChildProcess[] = [];
+    const retiredPromises: Promise<void>[] = [];
     const stallScript =
       "const k=require(process.env.KOFFI_PATH).load('kernel32.dll');" +
       "const h=k.func('void * __stdcall OpenJobObjectW(uint32_t a,int32_t i,const char16_t *n)')(0x001F,0,process.env.JOB_NAME);" +
@@ -857,6 +890,11 @@ process.exit(0);
         let spawned = false;
         let killRequested = false;
         const exitListeners: ((code: number | null) => void)[] = [];
+        retiredPromises.push(
+          new Promise<void>((resolve) => {
+            exitListeners.push(() => resolve());
+          }),
+        );
         const retire = (code: number | null): void => {
           if (exited) return;
           exited = true;
@@ -950,13 +988,7 @@ process.exit(0);
           }
         }
         const settled = await Promise.race([
-          Promise.allSettled(
-            spawnedChildren.map((child) =>
-              child.exitCode !== null || child.signalCode !== null
-                ? Promise.resolve()
-                : once(child, "exit"),
-            ),
-          ),
+          Promise.allSettled(retiredPromises),
           new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error("stall child did not exit during cleanup")), 5_000),
           ),
