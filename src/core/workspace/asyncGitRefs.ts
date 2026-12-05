@@ -1,4 +1,4 @@
-import { open, readFile, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
@@ -13,6 +13,8 @@ const REF_TARGET_PATTERN = /^refs\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const MAX_SYMREF_DEPTH = 5;
 /** Bound packed-refs parsing so large files defer to Git off the fast path. */
 export const MAX_PACKED_REFS_BYTES = 256 * 1024;
+/** Bound individual metadata files (config, HEAD, loose refs, commondir) off the fast path. */
+export const MAX_GIT_METADATA_BYTES = 64 * 1024;
 
 export type VerifiedObjectEntry = {
   objectsKey: string;
@@ -42,6 +44,26 @@ export async function tryResolveDispatchBaseFast(
   if (signal?.aborted) throw signal.reason;
   const layout = await readGitLayout(repo, signal);
   if (!layout || signal?.aborted) return undefined;
+
+  if (typeof process.getuid === "function") {
+    const uid = process.getuid();
+    const [repoInfo, gitInfo, commonInfo] = await Promise.all([
+      stat(repo).catch(() => null),
+      stat(layout.gitDir).catch(() => null),
+      stat(layout.commonDir).catch(() => null),
+    ]);
+    if (
+      !repoInfo ||
+      !gitInfo ||
+      !commonInfo ||
+      repoInfo.uid !== uid ||
+      gitInfo.uid !== uid ||
+      commonInfo.uid !== uid ||
+      signal?.aborted
+    ) {
+      return undefined;
+    }
+  }
 
   if (verifiedStore) {
     const objectsKey = await readObjectStoreKey(layout.commonDir);
@@ -115,6 +137,26 @@ export async function readRepoObjectStoreSnapshot(
   if (signal?.aborted) return undefined;
   const layout = await readGitLayout(repo, signal);
   if (!layout || signal?.aborted) return undefined;
+
+  if (typeof process.getuid === "function") {
+    const uid = process.getuid();
+    const [repoInfo, gitInfo, commonInfo] = await Promise.all([
+      stat(repo).catch(() => null),
+      stat(layout.gitDir).catch(() => null),
+      stat(layout.commonDir).catch(() => null),
+    ]);
+    if (
+      !repoInfo ||
+      !gitInfo ||
+      !commonInfo ||
+      repoInfo.uid !== uid ||
+      gitInfo.uid !== uid ||
+      commonInfo.uid !== uid ||
+      signal?.aborted
+    ) {
+      return undefined;
+    }
+  }
   const objectsKey = await readObjectStoreKey(layout.commonDir);
   if (!objectsKey || signal?.aborted) return undefined;
   const looseExists = await hasLooseObject(layout.commonDir, oid);
@@ -280,37 +322,23 @@ async function loadPackedRefs(
   commonDir: string,
   signal?: AbortSignal,
 ): Promise<Map<string, string> | null> {
-  if (signal?.aborted) return null;
-  const path = join(commonDir, "packed-refs");
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(path, "r");
-    const buffer = Buffer.allocUnsafe(MAX_PACKED_REFS_BYTES + 1);
-    let offset = 0;
-    while (offset < buffer.length) {
-      if (signal?.aborted) return null;
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (offset > MAX_PACKED_REFS_BYTES) return null;
-    const content = buffer.subarray(0, offset).toString("utf8");
-    const refs = new Map<string, string>();
-    for (const line of content.split(/\r?\n/)) {
-      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
-      const space = line.indexOf(" ");
-      if (space <= 0) continue;
-      const sha = line.slice(0, space);
-      const ref = line.slice(space + 1).trim();
-      if (ref && SHA_PATTERN.test(sha)) refs.set(ref, sha.toLowerCase());
-    }
-    return refs;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? new Map() : null;
-  } finally {
-    await handle?.close().catch(() => {});
+  const content = await readTextBounded(
+    join(commonDir, "packed-refs"),
+    MAX_PACKED_REFS_BYTES,
+    signal,
+  );
+  if (content === null) return new Map();
+  if (content === undefined) return null;
+  const refs = new Map<string, string>();
+  for (const line of content.split(/\r?\n/)) {
+    if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+    const space = line.indexOf(" ");
+    if (space <= 0) continue;
+    const sha = line.slice(0, space);
+    const ref = line.slice(space + 1).trim();
+    if (ref && SHA_PATTERN.test(sha)) refs.set(ref, sha.toLowerCase());
   }
+  return refs;
 }
 
 async function resolveDefaultBranchName(refs: RefReader): Promise<string | undefined> {
@@ -358,21 +386,41 @@ async function resolveDefaultBranchName(refs: RefReader): Promise<string | undef
 }
 
 /**
- * Returns file text, `null` when absent (`ENOENT`/`ENOTDIR`), or `undefined`
- * when unreadable so callers defer to Git instead of treating an unreadable
- * file as missing.
+ * Returns file text within `maxBytes`, `null` when absent (`ENOENT`/`ENOTDIR`),
+ * or `undefined` when unreadable or oversized so callers defer to Git.
  */
+async function readTextBounded(
+  path: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string | null | undefined> {
+  if (signal?.aborted) return undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(path, "r");
+    const buffer = Buffer.allocUnsafe(maxBytes + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      if (signal?.aborted) return undefined;
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > maxBytes) return undefined;
+    return buffer.subarray(0, offset).toString("utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 async function readTextStrict(
   path: string,
   signal?: AbortSignal,
 ): Promise<string | null | undefined> {
-  if (signal?.aborted) return undefined;
-  try {
-    return await readFile(path, { encoding: "utf8", signal });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
-  }
+  return readTextBounded(path, MAX_GIT_METADATA_BYTES, signal);
 }
 
 /** Returns whether `path` exists, or `undefined` if probing failed with a non-ENOENT error. */

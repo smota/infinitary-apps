@@ -116,7 +116,9 @@ export class ProjectFileRules {
   private unregister: (() => void) | undefined;
   private staggerTimer: ReturnType<typeof setTimeout> | undefined;
   private staggerResolve: (() => void) | undefined;
-  private activeSweepController: AbortController | undefined;
+  private activeSweep:
+    | { repoId: string; controller: AbortController; run?: Promise<void> }
+    | undefined;
   private readonly staggerPending = new Set<string>();
   private readonly slowInFlight = new Map<
     string,
@@ -178,7 +180,11 @@ export class ProjectFileRules {
         // Skip repositories that already have an active read or an isolated slow retry.
         if (this.readings.get(repoId)?.running || this.slowInFlight.has(repoId)) continue;
         const controller = new AbortController();
-        this.activeSweepController = controller;
+        const sweepEntry: { repoId: string; controller: AbortController; run?: Promise<void> } = {
+          repoId,
+          controller,
+        };
+        this.activeSweep = sweepEntry;
         const timeoutMs = this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS;
         let timedOut = false;
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -187,6 +193,7 @@ export class ProjectFileRules {
           controller.abort();
         }, timeoutMs);
         const readPromise = this.read(repoId, { fetch: false, signal: controller.signal });
+        sweepEntry.run = readPromise;
         try {
           await Promise.race([
             readPromise,
@@ -207,7 +214,7 @@ export class ProjectFileRules {
         } finally {
           clearTimeout(stepTimeout);
           if (graceTimer !== undefined) clearTimeout(graceTimer);
-          if (this.activeSweepController === controller) this.activeSweepController = undefined;
+          if (this.activeSweep === sweepEntry) this.activeSweep = undefined;
         }
         if (timedOut && generation === this.staggerGeneration && !this.slowInFlight.has(repoId)) {
           void this.runSlowRetry(repoId, generation);
@@ -309,10 +316,18 @@ export class ProjectFileRules {
     this.staggerGeneration += 1;
     this.staggerDraining = false;
     this.staggerPending.clear();
-    this.activeSweepController?.abort();
-    this.activeSweepController = undefined;
-    for (const entry of this.slowInFlight.values()) entry.controller.abort();
+    const sweep = this.activeSweep;
+    this.activeSweep = undefined;
+    if (sweep) {
+      sweep.controller.abort();
+      if (sweep.run) this.abandonRunningRead(sweep.repoId, sweep.run);
+    }
+    const retries = [...this.slowInFlight.entries()];
     this.slowInFlight.clear();
+    for (const [repoId, entry] of retries) {
+      entry.controller.abort();
+      if (entry.run) this.abandonRunningRead(repoId, entry.run);
+    }
     if (this.staggerTimer !== undefined) {
       clearTimeout(this.staggerTimer);
       this.staggerTimer = undefined;

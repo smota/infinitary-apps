@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
 import { appPathsFor } from "../paths";
 import {
+  MAX_GIT_METADATA_BYTES,
   MAX_PACKED_REFS_BYTES,
   readRepoObjectStoreSnapshot,
   tryResolveDispatchBaseFast,
@@ -50,6 +52,14 @@ async function initRemoteAndClone(branch = "main") {
   await git(clone, ["remote", "set-head", "origin", branch]);
   return { origin, clone, sha };
 }
+
+const gitSupportsReftable = (() => {
+  try {
+    return execFileSync("git", ["init", "-h"], { encoding: "utf8" }).includes("--ref-format");
+  } catch {
+    return false;
+  }
+})();
 
 describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
   it("resolves origin/HEAD, chained symrefs, loose refs, and packed-refs with zero git spawns on steady-state reads", async () => {
@@ -306,20 +316,6 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Real disposable reftable repository: verify service parity via Git fallback
-    const reftableOrigin = scratchDir("infinitary-fast-refs-reftable-origin-");
-    const reftableClone = scratchDir("infinitary-fast-refs-reftable-clone-");
-    await git(reftableOrigin, ["init", "-q", "--bare", "--ref-format=reftable", "-b", "main"]);
-    await git(reftableClone, ["clone", "-q", "--ref-format=reftable", reftableOrigin, "."]);
-    const reftableSha = await commitFile(reftableClone, "r.txt", "reftable\n", "reftable init");
-    await git(reftableClone, ["push", "-q", "-u", "origin", "main"]);
-    await git(reftableClone, ["remote", "set-head", "origin", "main"]);
-    expect(await workspace.dispatchBase(reftableClone, "origin", { fetch: false })).toEqual({
-      sha: reftableSha,
-      ref: "origin/main",
-      fetch: "none",
-    });
-
     // Invalid symbolic ref targets (dot-prefixed, trailing dot, intermediate .lock)
     // chain to a valid `refs/remotes/origin/main` so only the early target validator rejects them.
     const { clone: badTarget, sha: badTargetSha } = await initRemoteAndClone("main");
@@ -358,16 +354,60 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       }),
     ).toBeUndefined();
 
-    // Oversized packed-refs defers to git and still resolves
+    // Warmed oversized packed-refs defers to git (verified via Git launch) and still resolves
     const { clone: bigPack, sha: bigSha } = await initRemoteAndClone("main");
     await git(bigPack, ["pack-refs", "--all"]);
+    expect(await workspace.dispatchBase(bigPack, "origin", { fetch: false })).toEqual({
+      sha: bigSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
     const padCount = Math.ceil(MAX_PACKED_REFS_BYTES / 50) + 1;
     appendFileSync(
       join(bigPack, ".git", "packed-refs"),
       Array.from({ length: padCount }, (_, i) => `${bigSha} refs/tags/pad-${i}\n`).join(""),
     );
+    const bigPackSpy = vi.spyOn(gitProcess, "runGitProcess");
     expect(await workspace.dispatchBase(bigPack, "origin", { fetch: false })).toEqual({
       sha: bigSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    expect(bigPackSpy).toHaveBeenCalled();
+    bigPackSpy.mockRestore();
+
+    // Warmed oversized config metadata defers to git (verified via Git launch) and still resolves
+    const { clone: bigConfig, sha: bigConfigSha } = await initRemoteAndClone("main");
+    expect(await workspace.dispatchBase(bigConfig, "origin", { fetch: false })).toEqual({
+      sha: bigConfigSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    appendFileSync(
+      join(bigConfig, ".git", "config"),
+      `# ${"x".repeat(MAX_GIT_METADATA_BYTES + 128)}\n`,
+    );
+    const bigConfigSpy = vi.spyOn(gitProcess, "runGitProcess");
+    expect(await workspace.dispatchBase(bigConfig, "origin", { fetch: false })).toEqual({
+      sha: bigConfigSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    expect(bigConfigSpy).toHaveBeenCalled();
+    bigConfigSpy.mockRestore();
+  });
+
+  it.runIf(gitSupportsReftable)("defers real reftable repositories to git", async () => {
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-rt-app-")));
+    const reftableOrigin = scratchDir("infinitary-fast-refs-reftable-origin-");
+    const reftableClone = scratchDir("infinitary-fast-refs-reftable-clone-");
+    await git(reftableOrigin, ["init", "-q", "--bare", "--ref-format=reftable", "-b", "main"]);
+    await git(reftableClone, ["clone", "-q", "--ref-format=reftable", reftableOrigin, "."]);
+    const reftableSha = await commitFile(reftableClone, "r.txt", "reftable\n", "reftable init");
+    await git(reftableClone, ["push", "-q", "-u", "origin", "main"]);
+    await git(reftableClone, ["remote", "set-head", "origin", "main"]);
+    expect(await workspace.dispatchBase(reftableClone, "origin", { fetch: false })).toEqual({
+      sha: reftableSha,
       ref: "origin/main",
       fetch: "none",
     });

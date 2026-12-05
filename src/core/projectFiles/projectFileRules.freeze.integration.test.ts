@@ -382,10 +382,15 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
 
     let releaseHung: (() => void) | undefined;
+    let releaseDirectHung: (() => void) | undefined;
     let releaseHungTwoRetry: (() => void) | undefined;
     let onHungFirstCallStarted: (() => void) | undefined;
     const hungFirstCallStarted = new Promise<void>((resolve) => {
       onHungFirstCallStarted = resolve;
+    });
+    let onDirectHungStarted: (() => void) | undefined;
+    const directHungStarted = new Promise<void>((resolve) => {
+      onDirectHungStarted = resolve;
     });
     let hungCalls = 0;
     let hungTwoCalls = 0;
@@ -404,6 +409,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
             await new Promise<void>((resolve) => {
               releaseHung = resolve;
             });
+          } else if (hungCalls === 2) {
+            onDirectHungStarted?.();
+            // Hold the transferred direct read to verify no slow retry queues behind it.
+            await new Promise<void>((resolve) => {
+              releaseDirectHung = resolve;
+            });
           }
         } else if (repoDir === hungTwo.path) {
           hungTwoCalls += 1;
@@ -412,10 +423,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
               signal?.addEventListener("abort", () => resolve(), { once: true });
             });
           } else if (hungTwoCalls === 2) {
-            // Hold `hungTwo`'s isolated slow retry until aborted or released.
+            // Hold `hungTwo`'s isolated slow retry in uncancellable metadata.
             await new Promise<void>((resolve) => {
               releaseHungTwoRetry = resolve;
-              signal?.addEventListener("abort", () => resolve(), { once: true });
             });
           }
         } else if (repoDir === slowTwo.path) {
@@ -435,6 +445,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
     cleanups.push(() => {
       releaseHung?.();
+      releaseDirectHung?.();
       releaseHungTwoRetry?.();
       reader.stop();
     });
@@ -443,19 +454,21 @@ describe("ProjectFileRules minute-pass stalls", () => {
     await hungFirstCallStarted;
     // Queue a direct read on `hung` while its first timed-out FS read is still active.
     const directHung = reader.read(hung.id, { fetch: false });
-    await directHung;
-    // `directHung` must have been released past grace while the uncancelled call 1 was still stuck.
-    expect(hungCalls).toBe(2);
-    expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
+    await directHungStarted;
     releaseHung?.();
 
-    // `slowTwo` completes its own slow retry and `healthy` finishes while `hungTwo`'s retry is stuck.
+    // `slowTwo` completes its own slow retry and `healthy` finishes while `directHung` and `hungTwo`'s retry are held.
     await expect
       .poll(() => scheduler.fileRules(slowTwo.id).length, { timeout: 10_000, interval: 25 })
       .toBe(1);
     await expect
       .poll(() => scheduler.fileRules(healthy.id).length, { timeout: 10_000, interval: 25 })
       .toBe(1);
+    // No slow retry queued behind the held `directHung` read.
+    expect(hungCalls).toBe(2);
+    releaseDirectHung?.();
+    await directHung;
+    expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
     expect(scheduler.fileRules(hungTwo.id)).toHaveLength(0);
 
     // Push a new commit to `healthy` and tick while `hungTwo`'s slow retry is still held.
@@ -469,7 +482,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(updatedHealthySha);
-    // A direct read on `hungTwo` supersedes its stalled slow retry and completes.
+    // Stopping while `hungTwo`'s slow retry is held in uncancellable metadata must release its slot
+    // so a subsequent direct read completes without waiting for `releaseHungTwoRetry`.
+    reader.stop();
     await reader.read(hungTwo.id, { fetch: false });
     expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(hungTwo.sha);
     releaseHungTwoRetry?.();
@@ -494,10 +509,19 @@ describe("ProjectFileRules minute-pass stalls", () => {
     >();
     const pendingSettings = new Map<string, unknown>();
 
-    // Write initial `.infinitary/settings.json` and commit so `settingsPending` and `settings.apply` are real.
+    // Write initial `.infinitary/settings.json` and an active one-time rule `active-once`.
     writeFileSync(
       join(repo.path, ".infinitary", "settings.json"),
       JSON.stringify({ scope: "Initial scope." }),
+    );
+    mkdirSync(join(repo.path, ".infinitary", "rules"), { recursive: true });
+    writeFileSync(
+      join(repo.path, ".infinitary", "rules", "active-once.json"),
+      JSON.stringify({ name: "Active once", when: { kind: "once", at: "2026-12-05T10:05:00Z" } }),
+    );
+    writeFileSync(
+      join(repo.path, ".infinitary", "rules", "active-once.md"),
+      "Initial once prompt.",
     );
     const initialSha = await commitRule(repo.path, 13, 60, "Inspect repo 13.");
     await git(repo.path, ["push", "-q", "origin", "main"]);
@@ -553,16 +577,25 @@ describe("ProjectFileRules minute-pass stalls", () => {
     await reader.read(repo.id, { fetch: false });
     await reader.applySettings(repo.id, initialSha);
     expect(appliedSettings.get(repo.id)?.commit).toBe(initialSha);
-    const checkRule = scheduler.fileRules(repo.id)[0];
-    if (!checkRule) throw new Error("Expected initial rule");
+    const checkRule = scheduler.fileRules(repo.id).find((rule) => rule.source?.key === "check");
+    const activeOnceRule = scheduler
+      .fileRules(repo.id)
+      .find((rule) => rule.source?.key === "active-once");
+    if (!checkRule || !activeOnceRule) throw new Error("Expected initial rules");
     scheduler.update(checkRule.id, {}, { enable: true });
+    scheduler.update(activeOnceRule.id, {}, { enable: true });
 
-    // Commit a `once` rule (valid at 10:00), an update to `check`, and a `settings.json` change.
+    // Commit a new `once` rule (valid at 10:00), an unapproved update to `active-once`,
+    // an update to `check`, and a `settings.json` change.
     writeFileSync(
       join(repo.path, ".infinitary", "rules", "one-shot.json"),
       JSON.stringify({ name: "One shot", when: { kind: "once", at: "2026-12-05T10:05:00Z" } }),
     );
     writeFileSync(join(repo.path, ".infinitary", "rules", "one-shot.md"), "Run once.");
+    writeFileSync(
+      join(repo.path, ".infinitary", "rules", "active-once.md"),
+      "Updated once prompt.",
+    );
     writeFileSync(
       join(repo.path, ".infinitary", "settings.json"),
       JSON.stringify({ scope: "Updated scope." }),
@@ -576,20 +609,27 @@ describe("ProjectFileRules minute-pass stalls", () => {
     abortOnSettingsRevList = abortController;
     await reader.read(repo.id, { fetch: false, signal: abortController.signal });
     abortOnSettingsRevList = undefined;
-    expect(scheduler.fileRules(repo.id)).toHaveLength(1);
-    expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
+    expect(scheduler.fileRules(repo.id)).toHaveLength(2);
+    expect(scheduler.fileRules(repo.id).every((rule) => rule.source?.commit === initialSha)).toBe(
+      true,
+    );
     expect(reader.pending(checkRule)).toBeUndefined();
+    expect(reader.pending(activeOnceRule)).toBeUndefined();
     expect(pendingSettings.size).toBe(0);
 
-    // Next, during `rev-list`, `nowMs` advances past 10:05 so `one-shot` expires without
-    // aborting `check`'s pending Apply or `settings.json`'s pending Apply.
+    // Next, during `settings.json` `rev-list`, `nowMs` advances past 10:05 so both `active-once`
+    // (unapproved update) and `one-shot` (adoption) expire without aborting `check` or `settings.json`.
     advanceOnRevList = true;
     await reader.read(repo.id, { fetch: false });
     expect(reader.faults()[0]?.faults).toEqual([
+      { kind: "passed", path: ".infinitary/rules/active-once.json" },
       { kind: "passed", path: ".infinitary/rules/one-shot.json" },
     ]);
-    expect(scheduler.fileRules(repo.id)).toHaveLength(1);
-    expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
+    expect(scheduler.fileRules(repo.id)).toHaveLength(2);
+    expect(scheduler.fileRules(repo.id).every((rule) => rule.source?.commit === initialSha)).toBe(
+      true,
+    );
+    expect(reader.pending(activeOnceRule)).toBeUndefined();
     expect(reader.pending(checkRule)).toMatchObject({ commit: nextSha });
     expect(pendingSettings.get(repo.id)).toMatchObject({
       commit: nextSha,
