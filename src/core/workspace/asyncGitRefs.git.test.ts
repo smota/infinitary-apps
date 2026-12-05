@@ -268,12 +268,14 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     });
 
     // Empty [remote "origin"] followed by [core] ; comment with url = (or line
-    // continuation) must not treat origin as configured: warm `remoteTip` first,
-    // remove local `main`, checkout `other`, and verify native `HEAD` wins.
+    // continuation) must not treat origin as configured: create all objects first,
+    // warm `remoteTip` on `main`, then switch to `other`, delete `main`, and verify `HEAD` wins.
     const { clone: emptyRemote, sha: remoteTip } = await initRemoteAndClone("main");
-    await workspace.dispatchBase(emptyRemote, "origin", { fetch: false });
     await git(emptyRemote, ["checkout", "-q", "-b", "other"]);
     const otherTip = await commitFile(emptyRemote, "other.txt", "other\n", "other tip");
+    await git(emptyRemote, ["checkout", "-q", "main"]);
+    await workspace.dispatchBase(emptyRemote, "origin", { fetch: false });
+    await git(emptyRemote, ["checkout", "-q", "other"]);
     await git(emptyRemote, ["branch", "-D", "main"]);
     writeFileSync(
       join(emptyRemote, ".git", "config"),
