@@ -229,17 +229,28 @@ let preGrandLaunchError = "";
 try {
   const preLine = await new Promise((res, rej) => {
     let out = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) { settled = true; rej(new Error("standInApp preGrand readiness timed out")); }
+    }, 10000);
     preChild.stdout.on("data", (d) => {
       out += d.toString();
       const lines = out.split(/\\r?\\n/);
-      for (const raw of lines.slice(0, -1)) {
+      out = lines.pop() ?? "";
+      for (const raw of lines) {
         const line = raw.trim();
         if (line.startsWith("spawn:")) preGrand = Number(line.slice(6));
-        else if (line.startsWith("error:")) preGrandLaunchError = line.slice(6);
-        else if (line.length > 0) { res(line); return; }
+        else if (line.startsWith("error:")) {
+          preGrandLaunchError = line.slice(6);
+          if (!settled) { settled = true; clearTimeout(timer); rej(new Error("preGrand launch failed: " + preGrandLaunchError)); }
+        } else if (line.length > 0 && !settled) {
+          settled = true; clearTimeout(timer); res(line); return;
+        }
       }
     });
-    preChild.once("exit", (c) => rej(new Error("preChild exited " + c)));
+    preChild.once("exit", (c) => {
+      if (!settled) { settled = true; clearTimeout(timer); rej(new Error("preChild exited " + c)); }
+    });
   });
   const [prePidStr, preBirth] = preLine.split(" ");
   preGrand = Number(prePidStr);
@@ -741,14 +752,13 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
         const tableAtRelease = result ? await readProcesses() : null;
         await new Promise((r) => setTimeout(r, 100));
         const payloadRanBeforeRelease = ranBeforeLead || existsSync(entryFile) || existsSync(outFile);
-        const byPidAtRelease = new Map((tableAtRelease ?? []).map((r) => [r.pid, r]));
-        const bashCandidates = (tableAtRelease ?? []).filter(
-          (r) =>
-            !r.exited &&
-            (r.pid === pid ||
-              (descendsFrom(r.pid, pid, byPidAtRelease) === true &&
-                r.name?.toLowerCase().includes("bash"))),
-        );
+        const gateHolders = result
+          ? await findFolderHolders([dir], { protectDescendants: false })
+          : undefined;
+        const bashHolders =
+          gateHolders?.status === "checked"
+            ? gateHolders.holders.filter((h) => /bash/i.test(h.name))
+            : [];
         const verifiedMembers = membersAtRelease.filter((memberPid) => {
           const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
           return Boolean(
@@ -757,14 +767,15 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
           );
         });
         const bashVerified =
-          bashCandidates.length > 0 &&
-          bashCandidates.every((candidate) =>
-            Boolean(
-              candidate.started?.match(/^win:\d+$/) &&
-                candidate.jobs?.some((j) => j.group === pid && j.started === result?.started) &&
-                membersAtRelease.includes(candidate.pid),
-            ),
-          );
+          bashHolders.length > 0 &&
+          bashHolders.every((bh) => {
+            const row = tableAtRelease?.find((r) => r.pid === bh.pid && !r.exited);
+            return Boolean(
+              bh.started.match(/^win:\d+$/) &&
+                membersAtRelease.includes(bh.pid) &&
+                row?.jobs?.some((j) => j.group === pid && j.started === result?.started),
+            );
+          });
         leadCheck = {
           pid,
           ...(result?.started ? { started: result.started } : {}),
@@ -971,10 +982,17 @@ setInterval(() => {}, 1000);
         capJobs.killForOwner("task-cap-cancel");
         const capOutcome = await capRun;
         const elapsedMs = Date.now() - startedCapAt;
+        // Inherited writer and launcher must still be holding the pipe open at settlement.
+        expect(capSockets.size).toBeGreaterThanOrEqual(2);
+        const heldInfo = JSON.parse(readFileSync(heldFile, "utf8")) as { pid?: number };
+        expect(heldInfo.pid && alive(heldInfo.pid)).toBe(true);
         expect(capOutcome).toMatchObject({ kind: "done", exitCode: null });
         expect(elapsedMs).toBeGreaterThanOrEqual(capMs - 30);
-        expect(elapsedMs).toBeLessThan(capMs + 500);
-        await expect.poll(() => killSpy.mock.calls.length, { timeout: 2_000 }).toBe(1);
+        expect(elapsedMs).toBeLessThan(capMs + 250);
+        const launchKills = killSpy.mock.instances.filter((inst) =>
+          (inst as ChildProcess).spawnargs?.some((arg) => arg.includes("holdOpen")),
+        );
+        expect(launchKills.length).toBe(1);
         expect(capJobs.runningJobCount("task-cap-cancel")).toBe(0);
         expect(exits).toEqual([]);
       } finally {
@@ -1079,7 +1097,10 @@ setInterval(() => {}, 1000);
         expect(closeReport.holders).toBe("checked");
         expect(
           closeReport.programs.some(
-            (p) => p.pid === pendingBeforeClose[0]?.group && p.outcome === "ended",
+            (p) =>
+              p.pid === pendingBeforeClose[0]?.group &&
+              p.started === pendingBeforeClose[0]?.started &&
+              p.outcome === "ended",
           ),
         ).toBe(true);
         releaseGate();
