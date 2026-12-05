@@ -243,6 +243,28 @@ function captureSpawnReceipt(proc: ChildProcess): {
   return { receipt: () => ({ pid, started, error }), done };
 }
 
+/** Retires `proc` if still running and drains `capture` within `timeoutMs`. */
+async function retireAndDrainLauncher(
+  proc: ChildProcess,
+  capture: { done: Promise<void> },
+  label: string,
+  timeoutMs = 2_000,
+): Promise<{ exited: boolean; drained: boolean }> {
+  if (proc.exitCode === null && proc.signalCode === null) {
+    try {
+      proc.kill();
+    } catch {}
+  }
+  const exited = await awaitExitBounded(proc, label, timeoutMs)
+    .then(() => true)
+    .catch(() => false);
+  const drained = await Promise.race([
+    capture.done.then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+  ]);
+  return { exited, drained };
+}
+
 /** Confirms a detached fixture stopped by birth-verified liveness or recorded a launch failure. */
 async function awaitDetachedStop(receipt: DetachedStopReceipt, timeoutMs = 10_000): Promise<void> {
   const label = receipt.label ?? "detached fixture";
@@ -416,9 +438,11 @@ try {
   adoptedGrandchild = Boolean(preStarted && checkJobs.adopt(preChild.pid, preStarted) && checkJobs.members()?.get(preChild.pid)?.includes(preGrand));
 } finally {
   let stopRefused = false;
+  let preStdoutDrained = false;
   try {
     try { preChild.kill(); } catch {}
-    await Promise.all([waitPreChildExit(), waitPreChildStdout()]);
+    const [, drained] = await Promise.all([waitPreChildExit(), waitPreChildStdout()]);
+    preStdoutDrained = Boolean(drained);
     if (preGrand > 0) {
       if (!preGrandStarted) throw new Error("standInApp preGrand missing birth stamp");
       const birthStopped = (p, b) => {
@@ -446,6 +470,7 @@ try {
   if (!(!preChildSpawned && preChildError) && preChild.exitCode === null && preChild.signalCode === null) {
     throw new Error("standInApp preChild failed to retire");
   }
+  if (!preStdoutDrained) throw new Error("standInApp preChild stdout failed to drain");
   if (stopRefused) throw new Error("standInApp failed to terminate preGrand");
   if (preGrand === 0 && !preGrandLaunchError) {
     throw new Error("standInApp preGrand launch state was never reported");
@@ -704,6 +729,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     } finally {
       let ownerDrained = true;
       let leaderTimedOut = false;
+      let leaderStdoutDrained = true;
       try {
         if (grandchild > 0 && grandchildBirth) {
           stopOutcome = terminateWindowsRun(grandchild, grandchildBirth);
@@ -723,7 +749,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
             } catch {}
           }
           leaderTimedOut = !(await waitLeaderExit());
-          await waitLeaderStdout();
+          leaderStdoutDrained = await waitLeaderStdout();
           ownerDrained = await closeOwnerSockets(server, sockets);
           if (!grandchildBirth) {
             await awaitDetachedStop({
@@ -762,6 +788,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       }
       expect(ownerDrained).toBe(true);
       expect(leaderTimedOut).toBe(false);
+      expect(leaderStdoutDrained).toBe(true);
       if (stopOutcome !== undefined) {
         expect(["sent", "gone"]).toContain(stopOutcome);
         expect(grandStillHolds).toBe(false);
@@ -1476,8 +1503,8 @@ setInterval(() => {}, 1000);
     });
     let left: { pid: number; started: string; visible: boolean } | undefined;
     try {
-      const code = await awaitExitBounded(child, "outliving app", 30_000);
-      await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
+      const code = await awaitExitBounded(child, "outliving app", 15_000);
+      await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 15_000 }).toBe(true);
       left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
         pid: number;
         started: string;
@@ -1507,7 +1534,7 @@ setInterval(() => {}, 1000);
       expect(holder).toBeDefined();
       if (!holder) return;
       expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
-      await expect.poll(() => alive(left?.pid ?? 0), { timeout: 30_000 }).toBe(false);
+      await expect.poll(() => alive(left?.pid ?? 0), { timeout: 10_000 }).toBe(false);
     } finally {
       let ownerDrained = true;
       try {
@@ -1595,7 +1622,11 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
         "early-setup connected launcher",
         10_000,
       );
-      await connectedCapture.done;
+      const drainedOk = await Promise.race([
+        connectedCapture.done.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+      ]);
+      expect(drainedOk).toBe(true);
       expect(launcherCode).toBe(1);
       await expect.poll(() => connectedPid, { timeout: 10_000 }).toBeGreaterThan(0);
       const { pid: spawnedPid, started: spawnedBirth } = connectedCapture.receipt();
@@ -1610,6 +1641,11 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
         .poll(() => isBirthStopped(spawnedPid, spawnedBirth), { timeout: 5_000 })
         .toBe(true);
     } finally {
+      const retired = await retireAndDrainLauncher(
+        launcher,
+        connectedCapture,
+        "early-setup connected launcher",
+      );
       await closeOwnerSockets(owner, sockets);
       const { pid: spawnedPid, started: spawnedBirth, error: launchError } =
         connectedCapture.receipt();
@@ -1619,6 +1655,7 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
         error: launchError,
         label: "early-setup connected",
       });
+      expect(retired).toEqual({ exited: true, drained: true });
     }
 
     // Also verify early setup failure BEFORE the detached child connects cleans up deterministically.
@@ -1667,7 +1704,11 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
         "early-setup pre-connection launcher",
         10_000,
       );
-      await preCapture.done;
+      const preDrainedOk = await Promise.race([
+        preCapture.done.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+      ]);
+      expect(preDrainedOk).toBe(true);
       expect(preCode).toBe(1);
       const { pid: preSpawnedPid, started: preSpawnedBirth } = preCapture.receipt();
       expect(preSpawnedPid).toBeGreaterThan(0);
@@ -1685,6 +1726,11 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
         })
         .toBe(true);
     } finally {
+      const preRetired = await retireAndDrainLauncher(
+        preLauncher,
+        preCapture,
+        "early-setup pre-connection launcher",
+      );
       await closeOwnerSockets(preOwner, preSockets);
       writeFileSync(connectGate, "go");
       const { pid: preSpawnedPid, started: preSpawnedBirth, error: preLaunchError } =
@@ -1695,6 +1741,7 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
         error: preLaunchError,
         label: "early-setup pre-connection",
       });
+      expect(preRetired).toEqual({ exited: true, drained: true });
     }
   });
 
