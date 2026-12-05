@@ -1312,6 +1312,68 @@ describe("ProjectFileRules minute-pass stalls", () => {
         gitProcess.setGitWorkerCancelIpcDelayForTest(0);
       }
 
+      // Event-open and final-wait failures with a live host signal must fail closed with
+      // GitWorkerFailureError, never launch the child binary, and leave healthy siblings working.
+      const openFailCanaryFile = join(scratchDir("infinitary-open-fail-canary-"), "ran.txt");
+      const openFailAbort = new AbortController();
+      gitProcess.setGitWorkerFailCancelEventOpenForTest(true);
+      try {
+        await expect(
+          gitProcess.withBackgroundGitGate(
+            async () => {},
+            () =>
+              gitProcess.runGitProcess(
+                process.execPath,
+                ["-e", "require('fs').writeFileSync(process.argv[1], 'ran')", openFailCanaryFile],
+                { env: process.env, maxBuffer: 1024 * 1024, signal: openFailAbort.signal },
+              ),
+          ),
+        ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+        expect(existsSync(openFailCanaryFile)).toBe(false);
+      } finally {
+        gitProcess.setGitWorkerFailCancelEventOpenForTest(false);
+      }
+      await expect(
+        gitProcess.withBackgroundGitGate(
+          async () => {},
+          () =>
+            gitProcess.runGitProcess(process.execPath, ["-e", "process.stdout.write('ok')"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+        ),
+      ).resolves.toBe("ok");
+
+      const waitFailCanaryFile = join(scratchDir("infinitary-wait-fail-canary-"), "ran.txt");
+      const waitFailAbort = new AbortController();
+      gitProcess.setGitWorkerFailCancelEventWaitForTest(true);
+      try {
+        await expect(
+          gitProcess.withBackgroundGitGate(
+            async () => {},
+            () =>
+              gitProcess.runGitProcess(
+                process.execPath,
+                ["-e", "require('fs').writeFileSync(process.argv[1], 'ran')", waitFailCanaryFile],
+                { env: process.env, maxBuffer: 1024 * 1024, signal: waitFailAbort.signal },
+              ),
+          ),
+        ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+        expect(existsSync(waitFailCanaryFile)).toBe(false);
+      } finally {
+        gitProcess.setGitWorkerFailCancelEventWaitForTest(false);
+      }
+      await expect(
+        gitProcess.withBackgroundGitGate(
+          async () => {},
+          () =>
+            gitProcess.runGitProcess(process.execPath, ["-e", "process.stdout.write('ok')"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+        ),
+      ).resolves.toBe("ok");
+
       // Unexpected loss of the runner itself (without calling `terminateGitWorkerForTest`)
       // must settle in-flight work with GitWorkerFailureError, reap contained children via the
       // job object with launch observation disabled, and recover on a fresh runner.
@@ -1570,24 +1632,22 @@ describe("ProjectFileRules minute-pass stalls", () => {
       await git(repo.path, ["update-ref", "refs/remotes/origin/main", sha1]);
       await git(repo.path, ["reset", "--hard", localSha]);
 
-      const runnerLogFile = join(scratchDir("infinitary-e2e-runner-log-"), "launches.jsonl");
-      const readRunnerLog = () =>
-        existsSync(runnerLogFile)
-          ? readFileSync(runnerLogFile, "utf8")
-              .trim()
-              .split(/\r?\n/)
-              .filter(Boolean)
-              .map(
-                (line) => JSON.parse(line) as { pid?: number; inWorker?: boolean; args: string[] },
-              )
-          : [];
-
       const app2 = await launchApp({
         userDataDir,
         homeDir,
         withMockProvider: true,
-        env: { ...gitEnv, INFINITARY_GIT_RUNNER_LOG: runnerLogFile },
+        env: { ...gitEnv, INFINITARY_GIT_LAUNCH_CAPTURE: "1" },
       });
+      const readCapturedLaunches = () =>
+        app2.app.evaluate(
+          () =>
+            (
+              globalThis as Record<
+                string,
+                Array<{ args: string[]; timestampMs: number; inWorker: boolean }> | undefined
+              >
+            ).__infinitaryGitLaunches ?? [],
+        );
       try {
         // Startup tick must adopt Check 26 from sha1 via the Windows runner without fetch.
         await waitUntil(
@@ -1602,16 +1662,28 @@ describe("ProjectFileRules minute-pass stalls", () => {
           25_000,
           "Check 26 adopted from sha1 at startup",
         );
-        const startupLaunches = readRunnerLog();
+        const startupLaunches = await readCapturedLaunches();
+        const startupProjectFileLaunches = startupLaunches.filter(
+          (entry) =>
+            entry.args.includes(repo.path) &&
+            (entry.args.includes(".infinitary/") ||
+              entry.args.includes("cat-file") ||
+              entry.args.includes("merge-base") ||
+              entry.args.includes("remote.origin.pushurl")),
+        );
+        expect(startupProjectFileLaunches.length).toBeGreaterThan(0);
+        expect(
+          startupProjectFileLaunches.every((entry) => entry.inWorker === true),
+          JSON.stringify(startupProjectFileLaunches),
+        ).toBe(true);
         expect(
           startupLaunches.some(
             (entry) =>
               entry.inWorker === true &&
-              typeof entry.pid === "number" &&
-              entry.args.includes(repo.path),
+              entry.args.includes(repo.path) &&
+              entry.args.includes("fetch"),
           ),
-        ).toBe(true);
-        expect(startupLaunches.some((entry) => entry.args.includes("fetch"))).toBe(false);
+        ).toBe(false);
 
         // Advance refs/remotes/origin/main to sha2 while keeping HEAD at localSha, and wait
         // for the real 60s minute sweep to adopt Check 27 from sha2.
@@ -1631,16 +1703,15 @@ describe("ProjectFileRules minute-pass stalls", () => {
           80_000,
           "Check 27 adopted from sha2 on minute sweep",
         );
-        const sweepLaunches = readRunnerLog().slice(startupLaunches.length);
+        const sweepRepoLaunches = (await readCapturedLaunches())
+          .slice(startupLaunches.length)
+          .filter((entry) => entry.args.includes(repo.path));
+        expect(sweepRepoLaunches.length).toBeGreaterThan(0);
         expect(
-          sweepLaunches.some(
-            (entry) =>
-              entry.inWorker === true &&
-              typeof entry.pid === "number" &&
-              entry.args.includes(repo.path),
-          ),
+          sweepRepoLaunches.every((entry) => entry.inWorker === true),
+          JSON.stringify(sweepRepoLaunches),
         ).toBe(true);
-        expect(sweepLaunches.some((entry) => entry.args.includes("fetch"))).toBe(false);
+        expect(sweepRepoLaunches.some((entry) => entry.args.includes("fetch"))).toBe(false);
       } finally {
         await app2.close();
       }

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fork, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -295,12 +295,45 @@ let launchObserver:
   | undefined;
 let queuedObserver: ((args: readonly string[]) => void) | undefined;
 let failContainmentForTest = false;
+let failCancelEventOpenForTest = false;
+let failCancelEventWaitForTest = false;
 let cancelIpcDelayMsForTest = 0;
 let dispatchObserverForTest: ((args: readonly string[]) => void) | undefined;
+
+type ObservedLaunch = { args: readonly string[]; timestampMs: number; inWorker: boolean };
+const CAPTURE_GLOBAL_KEY = "__infinitaryGitLaunches";
+
+function recordObservedLaunch(
+  args: readonly string[],
+  signal: AbortSignal | undefined,
+  timestampMs: number,
+  inWorker: boolean,
+): void {
+  launchObserver?.(args, signal, timestampMs, inWorker);
+  if (process.env.INFINITARY_GIT_LAUNCH_CAPTURE === "1") {
+    const captureHost = globalThis as Record<string, ObservedLaunch[] | undefined>;
+    let list = captureHost[CAPTURE_GLOBAL_KEY];
+    if (!list) {
+      list = [];
+      captureHost[CAPTURE_GLOBAL_KEY] = list;
+    }
+    list.push({ args: [...args], timestampMs, inWorker });
+  }
+}
 
 /** Test-only hook to simulate Windows runner job-containment refusal. */
 export function setGitWorkerFailContainmentForTest(fail: boolean): void {
   failContainmentForTest = fail;
+}
+
+/** Test-only hook to simulate an unavailable cancellation event on `OpenEventW`. */
+export function setGitWorkerFailCancelEventOpenForTest(fail: boolean): void {
+  failCancelEventOpenForTest = fail;
+}
+
+/** Test-only hook to simulate a failed `WaitForSingleObject` check at final launch. */
+export function setGitWorkerFailCancelEventWaitForTest(fail: boolean): void {
+  failCancelEventWaitForTest = fail;
 }
 
 /** Test-only hook to delay IPC `{ cancel }` delivery while keeping out-of-band cancellation immediate. */
@@ -455,18 +488,7 @@ function ensureGitRunner(): GitRunnerHandle {
     if ("launched" in reply) {
       const entry = pending.get(reply.launched);
       if (entry) {
-        launchObserver?.(entry.args, entry.signal, reply.at, true);
-        const runnerLog = process.env.INFINITARY_GIT_RUNNER_LOG;
-        if (runnerLog) {
-          try {
-            appendFileSync(
-              runnerLog,
-              `${JSON.stringify({ pid: handle.pid, inWorker: true, at: reply.at, args: entry.args })}\n`,
-            );
-          } catch {
-            // Best-effort test diagnostic log.
-          }
-        }
+        recordObservedLaunch(entry.args, entry.signal, reply.at, true);
       }
       return;
     }
@@ -557,17 +579,25 @@ async function runGitInWindowsWorker(
   let cancelEventName: string | undefined;
   let cancelEventHandle: WindowsHandle | undefined;
   if (signal) {
-    const api = windowsJobApi();
-    if (!api) {
-      throw new GitWorkerFailureError("Windows cancellation event API unavailable for Git runner");
+    if (failCancelEventOpenForTest) {
+      cancelEventName = `Local\\infinitary-nonexistent-cancel-${process.pid}-${nextRunnerCallId}`;
+    } else {
+      const api = windowsJobApi();
+      if (!api) {
+        throw new GitWorkerFailureError(
+          "Windows cancellation event API unavailable for Git runner",
+        );
+      }
+      const idForEvent = nextRunnerCallId;
+      cancelEventName = `Local\\infinitary-git-cancel-${process.pid}-${idForEvent}-${randomUUID()}`;
+      const created = api.createEvent(null, 1, 0, cancelEventName);
+      if (!created) {
+        throw new GitWorkerFailureError(
+          "Failed to create Windows cancellation event for Git runner",
+        );
+      }
+      cancelEventHandle = created;
     }
-    const idForEvent = nextRunnerCallId;
-    cancelEventName = `Local\\infinitary-git-cancel-${process.pid}-${idForEvent}-${randomUUID()}`;
-    const created = api.createEvent(null, 1, 0, cancelEventName);
-    if (!created) {
-      throw new GitWorkerFailureError("Failed to create Windows cancellation event for Git runner");
-    }
-    cancelEventHandle = created;
   }
 
   return new Promise((resolve, reject) => {
@@ -604,8 +634,9 @@ async function runGitInWindowsWorker(
         maxBuffer,
         timeoutMs,
         ...(cancelEventName ? { cancelEventName } : {}),
+        ...(failCancelEventWaitForTest ? { testFailCancelEventWait: true } : {}),
         observeLaunch:
-          launchObserver !== undefined || Boolean(process.env.INFINITARY_GIT_RUNNER_LOG),
+          launchObserver !== undefined || process.env.INFINITARY_GIT_LAUNCH_CAPTURE === "1",
         observeQueue: queuedObserver !== undefined,
         paceMs,
       });
@@ -666,7 +697,7 @@ export async function runGitProcess(
           process.kill(-pid, "SIGTERM");
         },
         onLaunch: () => {
-          launchObserver?.(args, signal, Date.now(), false);
+          recordObservedLaunch(args, signal, Date.now(), false);
         },
       },
       { file, args, env, maxBuffer, timeoutMs, ownGroup },

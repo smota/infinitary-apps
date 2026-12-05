@@ -918,6 +918,26 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     }
     await expect(workspace.dispatchBase(badBareCfg, "origin", { fetch: false })).rejects.toThrow();
 
+    // Bare core.worktree key with no value after valid [remote "origin"] must defer to Git.
+    const { clone: badWorktreeCfg, sha: badWorktreeSha } = await initRemoteAndClone("main");
+    await git(badWorktreeCfg, ["pack-refs", "--all"]);
+    const badWorktreeSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badWorktreeCfg, badWorktreeSha)
+        : undefined;
+    appendFileSync(join(badWorktreeCfg, ".git", "config"), "\n[core]\n\tworktree\n");
+    if (badWorktreeSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badWorktreeCfg, "origin", {
+          objectsKey: badWorktreeSnap.objectsKey,
+          oids: new Map([[badWorktreeSha, badWorktreeSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(
+      workspace.dispatchBase(badWorktreeCfg, "origin", { fetch: false }),
+    ).rejects.toThrow();
+
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");
     await git(badPack, ["pack-refs", "--all"]);

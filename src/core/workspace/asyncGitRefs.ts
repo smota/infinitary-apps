@@ -11,6 +11,8 @@ const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const REPO_FORMAT_VERSION_PATTERN =
   /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
 const CORE_BARE_PATTERN = /^\s*bare(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
+const CORE_WORKTREE_EMPTY_PATTERN =
+  /^\s*worktree(?:\s*=\s*(?:"\s*"|\s*(?:[#;].*)?)|\s*(?:[#;].*)?)$/i;
 const GIT_BOOLEAN_PATTERN = /^(?:true|yes|on|1|false|no|off|0)$/i;
 const CONFIG_ASSIGNMENT_PATTERN =
   /^\s*[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*(?:"[^"\\]*"|[^"\\#;]*?)\s*)?(?:[#;].*)?$/;
@@ -257,6 +259,7 @@ function parseRemoteNames(config: string): Set<string> | undefined {
         const rawBare = bareMatch[1].trim().replace(/^"(.*)"$/, "$1");
         if (!GIT_BOOLEAN_PATTERN.test(rawBare)) return undefined;
       }
+      if (CORE_WORKTREE_EMPTY_PATTERN.test(line)) return undefined;
     }
     if (currentRemote && REMOTE_URL_PATTERN.test(line)) {
       names.add(currentRemote);

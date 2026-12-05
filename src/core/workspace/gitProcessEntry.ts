@@ -53,6 +53,7 @@ export type GitRunnerRequest =
       maxBuffer: number;
       timeoutMs?: number;
       cancelEventName?: string;
+      testFailCancelEventWait?: boolean;
       observeLaunch?: boolean;
       observeQueue?: boolean;
       paceMs?: number;
@@ -138,6 +139,7 @@ port.listen((msg) => {
     maxBuffer,
     timeoutMs,
     cancelEventName,
+    testFailCancelEventWait,
     observeLaunch,
     observeQueue,
     paceMs,
@@ -161,9 +163,12 @@ port.listen((msg) => {
     port.send({ id, workerFailure: "Failed to open Windows cancellation event for Git runner" });
     return;
   }
+  let waitCalls = 0;
   const readCancelEventState = (): "ok" | "cancelled" | "failed" => {
     if (cancelEventHandle === null || cancelApi === null) return "ok";
-    const state = cancelApi.waitForSingleObject(cancelEventHandle, 0);
+    waitCalls += 1;
+    const handleToWait = testFailCancelEventWait && waitCalls > 1 ? null : cancelEventHandle;
+    const state = cancelApi.waitForSingleObject(handleToWait, 0);
     if (state === WAIT_OBJECT_0) return "cancelled";
     if (state === WAIT_TIMEOUT) return "ok";
     return "failed";
