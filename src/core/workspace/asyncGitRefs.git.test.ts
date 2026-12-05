@@ -1,5 +1,10 @@
+import { execFile as execFileCallback } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFileCallback);
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
 import { appPathsFor } from "../paths";
@@ -93,6 +98,28 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     await git(clone, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/alias"]);
     await git(clone, ["pack-refs", "--all"]);
     spawnSpy.mockClear();
+    const packedWorkerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      packedWorkerLaunches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+    expect(
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(clone, "origin", { fetch: false }),
+      ),
+    ).toEqual({
+      sha,
+      ref: "origin/trunk",
+      fetch: "none",
+    });
+    if (typeof process.getuid === "function") {
+      expect(spawnSpy).not.toHaveBeenCalled();
+    } else if (process.platform === "win32") {
+      expect(packedWorkerLaunches.length).toBeGreaterThan(0);
+      expect(packedWorkerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
+    gitProcess.setGitProcessLaunchObserver(undefined);
     expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
       sha,
       ref: "origin/trunk",
@@ -162,37 +189,55 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     const { clone, sha } = await initRemoteAndClone("master");
     await git(clone, ["remote", "set-head", "origin", "--delete"]);
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
+    const workerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      workerLaunches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+    const backgroundDispatchBase = (repoPath: string) =>
+      gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(repoPath, "origin", { fetch: false }),
+      );
 
-    expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
+    expect(await backgroundDispatchBase(clone)).toEqual({
       sha,
       ref: "origin/master",
       fetch: "none",
     });
     spawnSpy.mockClear();
-    expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
+    workerLaunches.length = 0;
+    expect(await backgroundDispatchBase(clone)).toEqual({
       sha,
       ref: "origin/master",
       fetch: "none",
     });
     if (typeof process.getuid === "function") {
       expect(spawnSpy).not.toHaveBeenCalled();
+    } else if (process.platform === "win32") {
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
     }
 
     const worktree = scratchDir("infinitary-fast-refs-wt-");
     await git(clone, ["worktree", "add", "-q", worktree, "-b", "feature/wt"]);
-    expect(await workspace.dispatchBase(worktree, "origin", { fetch: false })).toEqual({
+    expect(await backgroundDispatchBase(worktree)).toEqual({
       sha,
       ref: "origin/master",
       fetch: "none",
     });
     spawnSpy.mockClear();
-    expect(await workspace.dispatchBase(worktree, "origin", { fetch: false })).toEqual({
+    workerLaunches.length = 0;
+    expect(await backgroundDispatchBase(worktree)).toEqual({
       sha,
       ref: "origin/master",
       fetch: "none",
     });
     if (typeof process.getuid === "function") {
       expect(spawnSpy).not.toHaveBeenCalled();
+    } else if (process.platform === "win32") {
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
     }
   });
 
@@ -416,12 +461,27 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       Array.from({ length: padCount }, (_, i) => `${bigSha} refs/tags/pad-${i}\n`).join(""),
     );
     const bigPackSpy = vi.spyOn(gitProcess, "runGitProcess");
-    expect(await workspace.dispatchBase(bigPack, "origin", { fetch: false })).toEqual({
+    const bigPackWorkerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      bigPackWorkerLaunches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+    expect(
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(bigPack, "origin", { fetch: false }),
+      ),
+    ).toEqual({
       sha: bigSha,
       ref: "origin/main",
       fetch: "none",
     });
     expect(bigPackSpy).toHaveBeenCalled();
+    if (process.platform === "win32") {
+      expect(bigPackWorkerLaunches.length).toBeGreaterThan(0);
+      expect(bigPackWorkerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
+    gitProcess.setGitProcessLaunchObserver(undefined);
     bigPackSpy.mockRestore();
 
     // Warmed oversized config metadata defers to git (verified via Git launch) and still resolves
@@ -472,11 +532,26 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
   it("defers to native Git when a disposable checkout becomes unreadable or refused", async () => {
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-refuse-")));
     const { clone, sha } = await initRemoteAndClone("main");
-    expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
+    const reftableWorkerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      reftableWorkerLaunches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+    expect(
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(clone, "origin", { fetch: false }),
+      ),
+    ).toEqual({
       sha,
       ref: "origin/main",
       fetch: "none",
     });
+    if (process.platform === "win32") {
+      expect(reftableWorkerLaunches.length).toBeGreaterThan(0);
+      expect(reftableWorkerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
+    gitProcess.setGitProcessLaunchObserver(undefined);
     // Corrupt HEAD so native Git refuses the checkout; direct dispatchBase must fail rather than returning warmed state.
     writeFileSync(join(clone, ".git", "HEAD"), "invalid-head-content\n");
     await expect(workspace.dispatchBase(clone, "origin", { fetch: false })).rejects.toThrow();
@@ -651,6 +726,72 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ).toBeUndefined();
     }
     await expect(workspace.dispatchBase(wtDir, "origin", { fetch: false })).rejects.toThrow();
+
+    // Edge whitespace in `gitdir: ` path and `commondir` (both worktree and `.git` directory) must defer to Git.
+    rmSync(wtDotGit, { force: true });
+    writeFileSync(wtDotGit, `gitdir: ${wtGitDir} \n`);
+    if (wtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(wtDir, "origin", {
+          objectsKey: wtSnap.objectsKey,
+          oids: new Map([[wtSha, wtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(wtDir, "origin", { fetch: false })).rejects.toThrow();
+
+    // Restore valid worktree `.git` and test trailing whitespace in worktree `commondir`.
+    rmSync(wtDotGit, { force: true });
+    writeFileSync(wtDotGit, wtOriginal);
+    const wtCommonFile = join(wtGitDir, "commondir");
+    const wtCommonOriginal = readFileSync(wtCommonFile, "utf8");
+    writeFileSync(wtCommonFile, `${wtCommonOriginal.replace(/\r?\n$/, "")} \n`);
+    if (wtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(wtDir, "origin", {
+          objectsKey: wtSnap.objectsKey,
+          oids: new Map([[wtSha, wtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(wtDir, "origin", { fetch: false })).rejects.toThrow();
+    writeFileSync(wtCommonFile, wtCommonOriginal);
+
+    // Trailing whitespace in `.git/commondir` (directory layout) must also defer to Git.
+    const { clone: dirCommonRepo, sha: dirCommonSha } = await initRemoteAndClone("main");
+    await git(dirCommonRepo, ["pack-refs", "--all"]);
+    const dirCommonSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(dirCommonRepo, dirCommonSha)
+        : undefined;
+    writeFileSync(join(dirCommonRepo, ".git", "commondir"), ". \n");
+    if (dirCommonSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(dirCommonRepo, "origin", {
+          objectsKey: dirCommonSnap.objectsKey,
+          oids: new Map([[dirCommonSha, dirCommonSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+
+    // POSIX nonregular metadata file (FIFO / named pipe) must defer without blocking FS threads.
+    if (typeof process.getuid === "function") {
+      const { clone: fifoRepo, sha: fifoSha } = await initRemoteAndClone("main");
+      await git(fifoRepo, ["pack-refs", "--all"]);
+      const fifoSnap = await readRepoObjectStoreSnapshot(fifoRepo, fifoSha);
+      if (!fifoSnap) throw new Error("Expected object store snapshot");
+      const packedPath = join(fifoRepo, ".git", "packed-refs");
+      rmSync(packedPath, { force: true });
+      await execFileAsync("mkfifo", [packedPath]);
+      const startedAt = Date.now();
+      expect(
+        await tryResolveDispatchBaseFast(fifoRepo, "origin", {
+          objectsKey: fifoSnap.objectsKey,
+          oids: new Map([[fifoSha, fifoSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+    }
 
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");

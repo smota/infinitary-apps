@@ -6,21 +6,32 @@ import { hostPlatform } from "../platform";
 
 const require = createRequire(import.meta.url);
 
-type WindowsProcessHandle = unknown;
+type WindowsHandle = unknown;
 
-type WindowsProcessApi = {
-  openProcess: (access: number, inherit: number, pid: number) => WindowsProcessHandle | null;
-  terminateProcess: (handle: WindowsProcessHandle, exitCode: number) => number;
-  closeHandle: (handle: WindowsProcessHandle) => number;
+type WindowsJobApi = {
+  createJobObject: (attributes: unknown, name: string) => WindowsHandle | null;
+  terminateJobObject: (job: WindowsHandle, exitCode: number) => number;
+  closeHandle: (handle: WindowsHandle) => number;
 };
 
-const PROCESS_TERMINATE = 0x0001;
-let cachedWinProcessApi: WindowsProcessApi | null | undefined;
+let cachedWinJobApi: WindowsJobApi | null | undefined;
+let cachedKoffiPath: string | undefined;
+let nextWorkerJobSeq = 1;
 
-function windowsProcessApi(): WindowsProcessApi | null {
-  if (cachedWinProcessApi !== undefined) return cachedWinProcessApi;
+function resolveKoffiPath(): string | undefined {
+  if (cachedKoffiPath !== undefined) return cachedKoffiPath;
+  try {
+    cachedKoffiPath = require.resolve("koffi");
+  } catch {
+    cachedKoffiPath = undefined;
+  }
+  return cachedKoffiPath;
+}
+
+function windowsJobApi(): WindowsJobApi | null {
+  if (cachedWinJobApi !== undefined) return cachedWinJobApi;
   if (hostPlatform() !== "win32") {
-    cachedWinProcessApi = null;
+    cachedWinJobApi = null;
     return null;
   }
   try {
@@ -28,36 +39,39 @@ function windowsProcessApi(): WindowsProcessApi | null {
       load: (lib: string) => { func: (sig: string) => (...args: never[]) => unknown };
     };
     const kernel32 = koffi.load("kernel32.dll");
-    cachedWinProcessApi = {
-      openProcess: kernel32.func(
-        "void * __stdcall OpenProcess(uint32_t access, int32_t inherit, uint32_t pid)",
-      ) as WindowsProcessApi["openProcess"],
-      terminateProcess: kernel32.func(
-        "int32_t __stdcall TerminateProcess(void *process, uint32_t exitCode)",
-      ) as WindowsProcessApi["terminateProcess"],
+    cachedWinJobApi = {
+      createJobObject: kernel32.func(
+        "void * __stdcall CreateJobObjectW(void *attributes, const char16_t *name)",
+      ) as WindowsJobApi["createJobObject"],
+      terminateJobObject: kernel32.func(
+        "int32_t __stdcall TerminateJobObject(void *job, uint32_t exitCode)",
+      ) as WindowsJobApi["terminateJobObject"],
       closeHandle: kernel32.func(
         "int32_t __stdcall CloseHandle(void *handle)",
-      ) as WindowsProcessApi["closeHandle"],
+      ) as WindowsJobApi["closeHandle"],
     };
   } catch {
-    cachedWinProcessApi = null;
+    cachedWinJobApi = null;
   }
-  return cachedWinProcessApi;
+  return cachedWinJobApi;
 }
 
-function openWindowsProcess(pid: number): WindowsProcessHandle | undefined {
-  const api = windowsProcessApi();
-  if (!api) return undefined;
-  try {
-    return api.openProcess(PROCESS_TERMINATE, 0, pid) ?? undefined;
-  } catch {
-    return undefined;
+function createWindowsWorkerJob(): { jobName: string; jobHandle: WindowsHandle } {
+  const api = windowsJobApi();
+  if (!api) {
+    throw new GitWorkerFailureError("Windows job containment API unavailable for Git worker");
   }
+  const jobName = `Local\\infinitary-git-worker-${process.pid}-${nextWorkerJobSeq++}`;
+  const jobHandle = api.createJobObject(null, jobName);
+  if (!jobHandle) {
+    throw new GitWorkerFailureError("Failed to create Windows job object for Git worker");
+  }
+  return { jobName, jobHandle };
 }
 
-function closeWindowsProcess(handle: WindowsProcessHandle | undefined): void {
+function closeWindowsHandle(handle: WindowsHandle | undefined): void {
   if (!handle) return;
-  const api = windowsProcessApi();
+  const api = windowsJobApi();
   if (!api) return;
   try {
     api.closeHandle(handle);
@@ -66,16 +80,16 @@ function closeWindowsProcess(handle: WindowsProcessHandle | undefined): void {
   }
 }
 
-function terminateAndCloseWindowsProcess(handle: WindowsProcessHandle | undefined): void {
+function terminateAndCloseWindowsJob(handle: WindowsHandle | undefined): void {
   if (!handle) return;
-  const api = windowsProcessApi();
+  const api = windowsJobApi();
   if (!api) return;
   try {
-    api.terminateProcess(handle, 1);
+    api.terminateJobObject(handle, 1);
   } catch {
-    // Process already exited.
+    // Job already terminated.
   } finally {
-    closeWindowsProcess(handle);
+    closeWindowsHandle(handle);
   }
 }
 
@@ -401,9 +415,43 @@ type WorkerReply =
   | { id: number; error: SubprocessErrorPayload };
 
 const GIT_WORKER_SOURCE = `
-const { parentPort } = require("node:worker_threads");
+const { parentPort, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
 const runSubprocess = ${SUBPROCESS_RUNNER_SOURCE};
+let containChild = () => {};
+if (workerData && workerData.jobName && workerData.koffiPath) {
+  const koffi = require(workerData.koffiPath);
+  const kernel32 = koffi.load("kernel32.dll");
+  const openJob = kernel32.func("void * __stdcall OpenJobObjectW(uint32_t access, int32_t inherit, const char16_t *name)");
+  const openProc = kernel32.func("void * __stdcall OpenProcess(uint32_t access, int32_t inherit, uint32_t pid)");
+  const assignJob = kernel32.func("int32_t __stdcall AssignProcessToJobObject(void *job, void *process)");
+  const getExitCode = kernel32.func("int32_t __stdcall GetExitCodeProcess(void *process, _Out_ uint32_t *code)");
+  const closeHandle = kernel32.func("int32_t __stdcall CloseHandle(void *handle)");
+  const job = openJob(0x0001 | 0x0008, 0, workerData.jobName);
+  if (!job) {
+    throw new Error("Failed to open worker job object");
+  }
+  containChild = (pid) => {
+    if (pid === undefined) return;
+    const proc = openProc(0x1101, 0, pid);
+    if (!proc) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+      throw new Error("Failed to open spawned Git child for job containment");
+    }
+    try {
+      if (!assignJob(job, proc)) {
+        const code = [0];
+        const stillActive = getExitCode(proc, code) && code[0] === 259;
+        if (stillActive) {
+          try { process.kill(pid, "SIGKILL"); } catch {}
+          throw new Error("Failed to assign spawned Git child to worker job");
+        }
+      }
+    } finally {
+      closeHandle(proc);
+    }
+  };
+}
 const active = new Map();
 let lastSpawnAt = 0;
 let paceQueue = Promise.resolve();
@@ -448,9 +496,10 @@ parentPort.on("message", (msg) => {
               spawn,
               killGroup: () => {},
               onLaunch: (pid) => {
+                containChild(pid);
                 lastSpawnAt = Date.now();
-                if (pid !== undefined) {
-                  parentPort.postMessage({ launched: id, at: lastSpawnAt, pid });
+                if (observeLaunch) {
+                  parentPort.postMessage({ launched: id, at: lastSpawnAt });
                 }
                 releaseSlot();
               },
@@ -493,7 +542,6 @@ parentPort.on("message", (msg) => {
 type PendingWorkerCall = {
   args: readonly string[];
   cmd: string;
-  processHandle?: WindowsProcessHandle;
   signal?: AbortSignal;
   onAbort?: () => void;
   resolve: (stdout: string) => void;
@@ -503,6 +551,7 @@ type PendingWorkerCall = {
 type GitWorkerHandle = {
   worker: Worker;
   pending: Map<number, PendingWorkerCall>;
+  jobHandle?: WindowsHandle;
 };
 
 let currentGitWorker: GitWorkerHandle | undefined;
@@ -510,9 +559,19 @@ let nextWorkerId = 1;
 
 function ensureGitWorker(): GitWorkerHandle {
   if (currentGitWorker) return currentGitWorker;
-  const worker = new Worker(GIT_WORKER_SOURCE, { eval: true });
+  const job = hostPlatform() === "win32" ? createWindowsWorkerJob() : undefined;
+  let worker: Worker;
+  try {
+    worker = new Worker(GIT_WORKER_SOURCE, {
+      eval: true,
+      workerData: job ? { jobName: job.jobName, koffiPath: resolveKoffiPath() } : undefined,
+    });
+  } catch (caught) {
+    closeWindowsHandle(job?.jobHandle);
+    throw caught;
+  }
   const pending = new Map<number, PendingWorkerCall>();
-  const handle: GitWorkerHandle = { worker, pending };
+  const handle: GitWorkerHandle = { worker, pending, jobHandle: job?.jobHandle };
   worker.unref();
   worker.on("message", (reply: WorkerReply) => {
     if ("queued" in reply) {
@@ -523,9 +582,6 @@ function ensureGitWorker(): GitWorkerHandle {
     if ("launched" in reply) {
       const entry = pending.get(reply.launched);
       if (entry) {
-        if (reply.pid !== undefined) {
-          entry.processHandle = openWindowsProcess(reply.pid);
-        }
         launchObserver?.(entry.args, entry.signal, reply.at, true);
       }
       return;
@@ -533,8 +589,6 @@ function ensureGitWorker(): GitWorkerHandle {
     const entry = pending.get(reply.id);
     if (!entry) return;
     pending.delete(reply.id);
-    closeWindowsProcess(entry.processHandle);
-    entry.processHandle = undefined;
     if (pending.size === 0) worker.unref();
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
     if ("stdout" in reply) {
@@ -557,10 +611,10 @@ function ensureGitWorker(): GitWorkerHandle {
   });
   const failAll = (caught: Error) => {
     if (currentGitWorker === handle) currentGitWorker = undefined;
+    terminateAndCloseWindowsJob(handle.jobHandle);
+    handle.jobHandle = undefined;
     for (const [id, entry] of pending) {
       pending.delete(id);
-      terminateAndCloseWindowsProcess(entry.processHandle);
-      entry.processHandle = undefined;
       if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
       entry.reject(caught);
     }
@@ -569,8 +623,10 @@ function ensureGitWorker(): GitWorkerHandle {
   worker.once("exit", (code) => {
     if (pending.size > 0) {
       failAll(new GitWorkerFailureError(`Git worker exited unexpectedly with code ${code}`));
-    } else if (currentGitWorker === handle) {
-      currentGitWorker = undefined;
+    } else {
+      if (currentGitWorker === handle) currentGitWorker = undefined;
+      closeWindowsHandle(handle.jobHandle);
+      handle.jobHandle = undefined;
     }
   });
   currentGitWorker = handle;

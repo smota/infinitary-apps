@@ -557,13 +557,18 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(updatedHealthySha);
-    // Stopping while `hungTwo`'s slow retry is held in uncancellable metadata must release its slot
-    // so both rule Apply and settings Apply complete without waiting for `releaseHungTwoRetry`.
-    reader.stop();
+    // While `hungTwo`'s slow retry is still held and owned by the running `reader`,
+    // both rule Apply (`apply()`) and settings Apply (`applySettings()`) must complete
+    // without waiting for `releaseHungTwoRetry`.
     await expect(reader.apply(hungTwoRule, updatedHungTwoSha)).resolves.toBe("applied");
     await reader.applySettings(hungTwo.id, updatedHungTwoSha);
     expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(updatedHungTwoSha);
     expect(appliedSettings.get(hungTwo.id)?.commit).toBe(updatedHungTwoSha);
+
+    // Stopping while `hungTwo`'s slow retry is held must also release its slot for direct reads.
+    reader.stop();
+    await reader.read(hungTwo.id, { fetch: false });
+    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(updatedHungTwoSha);
     releaseHungTwoRetry?.();
   });
 
@@ -1137,6 +1142,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       gitProcess.setGitProcessLaunchObserver(undefined);
       const victimPidFile = join(scratchDir("infinitary-victim-pid-"), "pid.txt");
       const victimTmpFile = `${victimPidFile}.tmp`;
+      const victimBeforeMs = Date.now();
       const victim = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
@@ -1160,6 +1166,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       await expect
         .poll(() => existsSync(victimPidFile), { timeout: 5_000, interval: 10 })
         .toBe(true);
+      const victimAfterMs = Date.now();
       const victimPid = Number(readFileSync(victimPidFile, "utf8").trim());
       const isPidAlive = (pid: number) => {
         try {
@@ -1174,7 +1181,14 @@ describe("ProjectFileRules minute-pass stalls", () => {
         if (victimReaped) return;
         const owned =
           process.platform === "win32"
-            ? readWindowsTable()?.some((row) => row.pid === victimPid && row.parent === process.pid)
+            ? readWindowsTable()?.some(
+                (row) =>
+                  row.pid === victimPid &&
+                  row.parent === process.pid &&
+                  row.bornMs !== undefined &&
+                  row.bornMs >= victimBeforeMs - 2_000 &&
+                  row.bornMs <= victimAfterMs + 2_000,
+              )
             : true;
         if (!owned) return;
         try {
