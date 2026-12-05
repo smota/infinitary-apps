@@ -938,6 +938,24 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       workspace.dispatchBase(badWorktreeCfg, "origin", { fetch: false }),
     ).rejects.toThrow();
 
+    // Non-ASCII whitespace (NBSP) indenting a config line must defer to Git.
+    const { clone: badNbspCfg, sha: badNbspSha } = await initRemoteAndClone("main");
+    await git(badNbspCfg, ["pack-refs", "--all"]);
+    const badNbspSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badNbspCfg, badNbspSha)
+        : undefined;
+    appendFileSync(join(badNbspCfg, ".git", "config"), "\n[user]\n\u00a0name = x\n");
+    if (badNbspSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badNbspCfg, "origin", {
+          objectsKey: badNbspSnap.objectsKey,
+          oids: new Map([[badNbspSha, badNbspSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(badNbspCfg, "origin", { fetch: false })).rejects.toThrow();
+
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");
     await git(badPack, ["pack-refs", "--all"]);

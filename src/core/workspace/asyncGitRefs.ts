@@ -4,20 +4,21 @@ import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
 const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/;
-const VALID_SECTION_INNER_PATTERN = /^[A-Za-z0-9.-]+(?:\s+"(?:[^"\\]|\\.)*")?$/;
-const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
-const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
+const SECTION_HEADER_PATTERN = /^[ \t]*\[([^\]]+)\][ \t]*(?:[#;].*)?$/;
+const VALID_SECTION_INNER_PATTERN = /^[A-Za-z0-9.-]+(?:[ \t]+"(?:[^"\\]|\\.)*")?$/;
+const REMOTE_SECTION_HEADER_PATTERN = /^remote[ \t]+"([^"]+)"$/i;
+const REMOTE_URL_PATTERN = /^[ \t]*url[ \t]*=[ \t]*[^ \t\r\n#;]/i;
 const REPO_FORMAT_VERSION_PATTERN =
-  /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
-const CORE_BARE_PATTERN = /^\s*bare(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
+  /^[ \t]*repositoryformatversion(?:[ \t]*=[ \t]*([^#;]*?)[ \t]*(?:[#;].*)?|[ \t]*(?:[#;].*)?)$/i;
+const CORE_BARE_PATTERN =
+  /^[ \t]*bare(?:[ \t]*=[ \t]*([^#;]*?)[ \t]*(?:[#;].*)?|[ \t]*(?:[#;].*)?)$/i;
 const CORE_WORKTREE_EMPTY_PATTERN =
-  /^\s*worktree(?:\s*=\s*(?:"\s*"|\s*(?:[#;].*)?)|\s*(?:[#;].*)?)$/i;
+  /^[ \t]*worktree(?:[ \t]*=[ \t]*(?:"[ \t]*"|[ \t]*(?:[#;].*)?)|[ \t]*(?:[#;].*)?)$/i;
 const GIT_BOOLEAN_PATTERN = /^(?:true|yes|on|1|false|no|off|0)$/i;
 const CONFIG_ASSIGNMENT_PATTERN =
-  /^\s*[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*(?:"[^"\\]*"|[^"\\#;]*?)\s*)?(?:[#;].*)?$/;
-const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
-const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
+  /^[ \t]*[A-Za-z][A-Za-z0-9-]*(?:[ \t]*=[ \t]*(?:"[^"\\]*"|[^"\\#;]*?)[ \t]*)?(?:[#;].*)?$/;
+const INCLUDE_SECTION_PATTERN = /^[ \t]*\[include(?:if\b|[ \t]*\])/im;
+const REFTABLE_CONFIG_PATTERN = /^[ \t]*refstorage[ \t]*=[ \t]*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
 const REF_TARGET_PATTERN = /^refs\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const MAX_SYMREF_DEPTH = 5;
@@ -225,17 +226,21 @@ async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLay
   return commonDir ? { gitDir, commonDir } : undefined;
 }
 
+function trimConfigAscii(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/g, "");
+}
+
 function parseRemoteNames(config: string): Set<string> | undefined {
   const names = new Set<string>();
   let currentRemote: string | undefined;
   let inCore = false;
   for (const line of config.split(/\r?\n/)) {
     // Line continuations can hide section-shaped text inside values; defer to Git.
-    if (line.trimEnd().endsWith("\\")) return undefined;
-    if (line.trimStart().startsWith("[")) {
+    if (line.replace(/[ \t]+$/, "").endsWith("\\")) return undefined;
+    if (line.replace(/^[ \t]+/, "").startsWith("[")) {
       const header = line.match(SECTION_HEADER_PATTERN);
       if (!header) return undefined;
-      const inner = header[1]?.trim() ?? "";
+      const inner = trimConfigAscii(header[1] ?? "");
       if (!VALID_SECTION_INNER_PATTERN.test(inner)) return undefined;
       if (/^extensions$/i.test(inner)) return undefined;
       inCore = /^core$/i.test(inner);
@@ -249,14 +254,14 @@ function parseRemoteNames(config: string): Set<string> | undefined {
       }
       continue;
     }
-    if (/^\s*(?:[#;].*)?$/.test(line)) continue;
+    if (/^[ \t]*(?:[#;].*)?$/.test(line)) continue;
     if (!CONFIG_ASSIGNMENT_PATTERN.test(line)) return undefined;
     if (inCore) {
       const versionMatch = line.match(REPO_FORMAT_VERSION_PATTERN);
-      if (versionMatch && versionMatch[1]?.trim() !== "0") return undefined;
+      if (versionMatch && trimConfigAscii(versionMatch[1] ?? "") !== "0") return undefined;
       const bareMatch = line.match(CORE_BARE_PATTERN);
       if (bareMatch && bareMatch[1] !== undefined) {
-        const rawBare = bareMatch[1].trim().replace(/^"(.*)"$/, "$1");
+        const rawBare = trimConfigAscii(bareMatch[1]).replace(/^"(.*)"$/, "$1");
         if (!GIT_BOOLEAN_PATTERN.test(rawBare)) return undefined;
       }
       if (CORE_WORKTREE_EMPTY_PATTERN.test(line)) return undefined;

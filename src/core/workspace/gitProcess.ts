@@ -291,6 +291,7 @@ let launchObserver:
       signal: AbortSignal | undefined,
       timestampMs: number,
       inWorker?: boolean,
+      inBackgroundGate?: boolean,
     ) => void)
   | undefined;
 let queuedObserver: ((args: readonly string[]) => void) | undefined;
@@ -299,27 +300,6 @@ let failCancelEventOpenForTest = false;
 let failCancelEventWaitForTest = false;
 let cancelIpcDelayMsForTest = 0;
 let dispatchObserverForTest: ((args: readonly string[]) => void) | undefined;
-
-type ObservedLaunch = { args: readonly string[]; timestampMs: number; inWorker: boolean };
-const CAPTURE_GLOBAL_KEY = "__infinitaryGitLaunches";
-
-function recordObservedLaunch(
-  args: readonly string[],
-  signal: AbortSignal | undefined,
-  timestampMs: number,
-  inWorker: boolean,
-): void {
-  launchObserver?.(args, signal, timestampMs, inWorker);
-  if (process.env.INFINITARY_GIT_LAUNCH_CAPTURE === "1") {
-    const captureHost = globalThis as Record<string, ObservedLaunch[] | undefined>;
-    let list = captureHost[CAPTURE_GLOBAL_KEY];
-    if (!list) {
-      list = [];
-      captureHost[CAPTURE_GLOBAL_KEY] = list;
-    }
-    list.push({ args: [...args], timestampMs, inWorker });
-  }
-}
 
 /** Test-only hook to simulate Windows runner job-containment refusal. */
 export function setGitWorkerFailContainmentForTest(fail: boolean): void {
@@ -369,6 +349,7 @@ export function setGitProcessLaunchObserver(
         signal: AbortSignal | undefined,
         timestampMs: number,
         inWorker?: boolean,
+        inBackgroundGate?: boolean,
       ) => void)
     | undefined,
   onQueued?: (args: readonly string[]) => void,
@@ -488,7 +469,7 @@ function ensureGitRunner(): GitRunnerHandle {
     if ("launched" in reply) {
       const entry = pending.get(reply.launched);
       if (entry) {
-        recordObservedLaunch(entry.args, entry.signal, reply.at, true);
+        launchObserver?.(entry.args, entry.signal, reply.at, true, true);
       }
       return;
     }
@@ -534,6 +515,11 @@ export async function terminateGitWorkerForTest(): Promise<void> {
   const handle = currentGitRunner;
   if (!handle) return;
   retireRunner(handle, "Git runner terminated for test");
+}
+
+/** Test-only helper returning the current Windows Git runner PID without altering runner state. */
+export function currentGitRunnerPidForTest(): number | undefined {
+  return currentGitRunner?.pid;
 }
 
 /** Test-only helper to kill only the runner OS process unexpectedly so natural exit cleanup is exercised. */
@@ -635,8 +621,7 @@ async function runGitInWindowsWorker(
         timeoutMs,
         ...(cancelEventName ? { cancelEventName } : {}),
         ...(failCancelEventWaitForTest ? { testFailCancelEventWait: true } : {}),
-        observeLaunch:
-          launchObserver !== undefined || process.env.INFINITARY_GIT_LAUNCH_CAPTURE === "1",
+        observeLaunch: launchObserver !== undefined,
         observeQueue: queuedObserver !== undefined,
         paceMs,
       });
@@ -697,7 +682,7 @@ export async function runGitProcess(
           process.kill(-pid, "SIGTERM");
         },
         onLaunch: () => {
-          recordObservedLaunch(args, signal, Date.now(), false);
+          launchObserver?.(args, signal, Date.now(), false, Boolean(gate));
         },
       },
       { file, args, env, maxBuffer, timeoutMs, ownGroup },

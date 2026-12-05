@@ -1312,10 +1312,33 @@ describe("ProjectFileRules minute-pass stalls", () => {
         gitProcess.setGitWorkerCancelIpcDelayForTest(0);
       }
 
-      // Event-open and final-wait failures with a live host signal must fail closed with
-      // GitWorkerFailureError, never launch the child binary, and leave healthy siblings working.
+      // Event-open and final-wait failures with a live host signal must fail closed with the
+      // intended GitWorkerFailureError, never launch the child binary, and spare an already-pending
+      // sibling on the same runner.
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          gitProcess.runGitProcess(process.execPath, ["-e", "0"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
+      const runnerPidBeforeOpenFail = gitProcess.currentGitRunnerPidForTest();
+      expect(runnerPidBeforeOpenFail).toBeTypeOf("number");
       const openFailCanaryFile = join(scratchDir("infinitary-open-fail-canary-"), "ran.txt");
+      let openFailLaunched = false;
+      gitProcess.setGitProcessLaunchObserver((args) => {
+        if (args.includes(openFailCanaryFile)) openFailLaunched = true;
+      });
       const openFailAbort = new AbortController();
+      const openSibling = gitProcess.withBackgroundGitGate(
+        { wait: async () => {}, paceMs: () => 150 },
+        () =>
+          gitProcess.runGitProcess(process.execPath, ["-e", "process.stdout.write('ok-open')"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
       gitProcess.setGitWorkerFailCancelEventOpenForTest(true);
       try {
         await expect(
@@ -1328,24 +1351,35 @@ describe("ProjectFileRules minute-pass stalls", () => {
                 { env: process.env, maxBuffer: 1024 * 1024, signal: openFailAbort.signal },
               ),
           ),
-        ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            gitProcess.isGitWorkerFailure(err) &&
+            /Failed to open Windows cancellation event/.test(err.message),
+        );
+        expect(openFailLaunched).toBe(false);
         expect(existsSync(openFailCanaryFile)).toBe(false);
       } finally {
         gitProcess.setGitWorkerFailCancelEventOpenForTest(false);
       }
-      await expect(
-        gitProcess.withBackgroundGitGate(
-          async () => {},
-          () =>
-            gitProcess.runGitProcess(process.execPath, ["-e", "process.stdout.write('ok')"], {
-              env: process.env,
-              maxBuffer: 1024 * 1024,
-            }),
-        ),
-      ).resolves.toBe("ok");
+      await expect(openSibling).resolves.toBe("ok-open");
+      expect(gitProcess.currentGitRunnerPidForTest()).toBe(runnerPidBeforeOpenFail);
 
+      const runnerPidBeforeWaitFail = gitProcess.currentGitRunnerPidForTest();
+      expect(runnerPidBeforeWaitFail).toBeTypeOf("number");
       const waitFailCanaryFile = join(scratchDir("infinitary-wait-fail-canary-"), "ran.txt");
+      let waitFailLaunched = false;
+      gitProcess.setGitProcessLaunchObserver((args) => {
+        if (args.includes(waitFailCanaryFile)) waitFailLaunched = true;
+      });
       const waitFailAbort = new AbortController();
+      const waitSibling = gitProcess.withBackgroundGitGate(
+        { wait: async () => {}, paceMs: () => 150 },
+        () =>
+          gitProcess.runGitProcess(process.execPath, ["-e", "process.stdout.write('ok-wait')"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
       gitProcess.setGitWorkerFailCancelEventWaitForTest(true);
       try {
         await expect(
@@ -1358,21 +1392,18 @@ describe("ProjectFileRules minute-pass stalls", () => {
                 { env: process.env, maxBuffer: 1024 * 1024, signal: waitFailAbort.signal },
               ),
           ),
-        ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            gitProcess.isGitWorkerFailure(err) &&
+            /Failed to read Windows cancellation event/.test(err.message),
+        );
+        expect(waitFailLaunched).toBe(false);
         expect(existsSync(waitFailCanaryFile)).toBe(false);
       } finally {
         gitProcess.setGitWorkerFailCancelEventWaitForTest(false);
       }
-      await expect(
-        gitProcess.withBackgroundGitGate(
-          async () => {},
-          () =>
-            gitProcess.runGitProcess(process.execPath, ["-e", "process.stdout.write('ok')"], {
-              env: process.env,
-              maxBuffer: 1024 * 1024,
-            }),
-        ),
-      ).resolves.toBe("ok");
+      await expect(waitSibling).resolves.toBe("ok-wait");
+      expect(gitProcess.currentGitRunnerPidForTest()).toBe(runnerPidBeforeWaitFail);
 
       // Unexpected loss of the runner itself (without calling `terminateGitWorkerForTest`)
       // must settle in-flight work with GitWorkerFailureError, reap contained children via the
@@ -1636,7 +1667,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
         userDataDir,
         homeDir,
         withMockProvider: true,
-        env: { ...gitEnv, INFINITARY_GIT_LAUNCH_CAPTURE: "1" },
+        env: { ...gitEnv, INFINITARY_GIT_LAUNCH_TRACE: "1" },
       });
       const readCapturedLaunches = () =>
         app2.app.evaluate(
@@ -1644,7 +1675,15 @@ describe("ProjectFileRules minute-pass stalls", () => {
             (
               globalThis as Record<
                 string,
-                Array<{ args: string[]; timestampMs: number; inWorker: boolean }> | undefined
+                | Array<{
+                    repo: string | undefined;
+                    command: string | undefined;
+                    isFetch: boolean;
+                    inWorker: boolean;
+                    inBackgroundGate: boolean;
+                    timestampMs: number;
+                  }>
+                | undefined
               >
             ).__infinitaryGitLaunches ?? [],
         );
@@ -1664,26 +1703,22 @@ describe("ProjectFileRules minute-pass stalls", () => {
         );
         const startupLaunches = await readCapturedLaunches();
         const startupProjectFileLaunches = startupLaunches.filter(
-          (entry) =>
-            entry.args.includes(repo.path) &&
-            (entry.args.includes(".infinitary/") ||
-              entry.args.includes("cat-file") ||
-              entry.args.includes("merge-base") ||
-              entry.args.includes("remote.origin.pushurl")),
+          (entry) => entry.repo === repo.path && entry.inBackgroundGate,
         );
         expect(startupProjectFileLaunches.length).toBeGreaterThan(0);
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "remote")).toBe(true);
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "symbolic-ref")).toBe(
+          true,
+        );
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "rev-parse")).toBe(
+          true,
+        );
+        expect(startupProjectFileLaunches.some((entry) => entry.command === "ls-tree")).toBe(true);
         expect(
           startupProjectFileLaunches.every((entry) => entry.inWorker === true),
           JSON.stringify(startupProjectFileLaunches),
         ).toBe(true);
-        expect(
-          startupLaunches.some(
-            (entry) =>
-              entry.inWorker === true &&
-              entry.args.includes(repo.path) &&
-              entry.args.includes("fetch"),
-          ),
-        ).toBe(false);
+        expect(startupProjectFileLaunches.some((entry) => entry.isFetch)).toBe(false);
 
         // Advance refs/remotes/origin/main to sha2 while keeping HEAD at localSha, and wait
         // for the real 60s minute sweep to adopt Check 27 from sha2.
@@ -1703,15 +1738,21 @@ describe("ProjectFileRules minute-pass stalls", () => {
           80_000,
           "Check 27 adopted from sha2 on minute sweep",
         );
-        const sweepRepoLaunches = (await readCapturedLaunches())
+        const sweepProjectFileLaunches = (await readCapturedLaunches())
           .slice(startupLaunches.length)
-          .filter((entry) => entry.args.includes(repo.path));
-        expect(sweepRepoLaunches.length).toBeGreaterThan(0);
+          .filter((entry) => entry.repo === repo.path && entry.inBackgroundGate);
+        expect(sweepProjectFileLaunches.length).toBeGreaterThan(0);
+        expect(sweepProjectFileLaunches.some((entry) => entry.command === "remote")).toBe(true);
+        expect(sweepProjectFileLaunches.some((entry) => entry.command === "symbolic-ref")).toBe(
+          true,
+        );
+        expect(sweepProjectFileLaunches.some((entry) => entry.command === "rev-parse")).toBe(true);
+        expect(sweepProjectFileLaunches.some((entry) => entry.command === "ls-tree")).toBe(true);
         expect(
-          sweepRepoLaunches.every((entry) => entry.inWorker === true),
-          JSON.stringify(sweepRepoLaunches),
+          sweepProjectFileLaunches.every((entry) => entry.inWorker === true),
+          JSON.stringify(sweepProjectFileLaunches),
         ).toBe(true);
-        expect(sweepRepoLaunches.some((entry) => entry.args.includes("fetch"))).toBe(false);
+        expect(sweepProjectFileLaunches.some((entry) => entry.isFetch)).toBe(false);
       } finally {
         await app2.close();
       }

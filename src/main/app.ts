@@ -32,6 +32,7 @@ import { DEV_STARTER_SETTING, markStarted } from "@core/update/devStarter";
 import { createInstalledUpdateChecker } from "@core/update/updateChecker";
 import { crewWorkHeldThere } from "@core/update/updateHold";
 import { configureWindowsGit, findWindowsGit } from "@core/windowsGit";
+import { setGitProcessLaunchObserver } from "@core/workspace/gitProcess";
 import type { CardOverlayAbsence } from "@shared/cardOverlay";
 import { APP_IDENTITIES, OWN_IDENTITY, readSpellings, runLabelOf } from "@shared/codeNames";
 import { settingFrom } from "@shared/envSettings";
@@ -495,6 +496,30 @@ export async function startApp(
   // (tests/e2e/window-starts-run.spec.ts).
   const relaunchNote =
     isDev && isolatedUserDataDir ? settingFrom(process.env, "RELAUNCH_NOTE") : undefined;
+  if (isDev && isolatedUserDataDir && settingFrom(process.env, "GIT_LAUNCH_TRACE") === "1") {
+    const trace: Array<{
+      repo: string | undefined;
+      command: string | undefined;
+      isFetch: boolean;
+      inWorker: boolean;
+      inBackgroundGate: boolean;
+      timestampMs: number;
+    }> = [];
+    (globalThis as Record<string, unknown>).__infinitaryGitLaunches = trace;
+    setGitProcessLaunchObserver((args, _signal, timestampMs, inWorker, inBackgroundGate) => {
+      if (trace.length >= 200) trace.shift();
+      const repo = args[0] === "-C" ? args[1] : undefined;
+      const command = args[0] === "-C" ? args[2] : args[0];
+      trace.push({
+        repo,
+        command,
+        isFetch: args.includes("fetch"),
+        inWorker: Boolean(inWorker),
+        inBackgroundGate: Boolean(inBackgroundGate),
+        timestampMs,
+      });
+    });
+  }
   const relaunchWith = (args: string[], execPath?: string) => {
     if (!isolatedUserDataDir) app.relaunch({ args, ...(execPath ? { execPath } : {}) });
     else if (relaunchNote) writeFileSync(relaunchNote, JSON.stringify(args));

@@ -814,15 +814,13 @@ export class WorkspaceService {
   ): Promise<DispatchBase> {
     // Windows cannot verify repository trust without native Git; skip all fast-path
     // and object-store probes there so unused filesystem waits never delay dispatch.
-    if (typeof process.getuid !== "function") {
+    if (typeof process.getuid !== "function" || fetchFirst) {
       return this.dispatchBaseFromGit(repo, remoteName, fetchFirst, signal);
     }
-    if (!fetchFirst) {
-      const entry = this.verifiedCommits.get(repo);
-      const verified: VerifiedObjectStore = entry ?? { objectsKey: "", oids: new Map() };
-      const fast = await tryResolveDispatchBaseFast(repo, remoteName, verified, signal);
-      if (fast) return fast;
-    }
+    const entry = this.verifiedCommits.get(repo);
+    const verified: VerifiedObjectStore = entry ?? { objectsKey: "", oids: new Map() };
+    const fast = await tryResolveDispatchBaseFast(repo, remoteName, verified, signal);
+    if (fast) return fast;
     const beforeKey = await readRepoObjectStoreKey(repo, signal);
     const result = await this.dispatchBaseFromGit(repo, remoteName, fetchFirst, signal);
     const oid = result.sha.toLowerCase();
