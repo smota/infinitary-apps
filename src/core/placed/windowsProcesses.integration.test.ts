@@ -144,6 +144,49 @@ function alive(pid: number): boolean {
   }
 }
 
+type DetachedStopReceipt = {
+  pid?: number;
+  started?: string;
+  error?: string;
+  label?: string;
+  alreadyStopped?: boolean;
+};
+
+/** Confirms a detached fixture stopped (birth-bound if known) or recorded a launch failure. */
+async function awaitDetachedStop(receipt: DetachedStopReceipt, timeoutMs = 10_000): Promise<void> {
+  const label = receipt.label ?? "detached fixture";
+  const pid = receipt.pid ?? 0;
+  if (pid <= 0) {
+    if (!receipt.error) {
+      throw new Error(`${label} neither launched nor recorded a launch error`);
+    }
+    return;
+  }
+  if (receipt.started) {
+    if (!receipt.alreadyStopped && alive(pid)) {
+      const outcome = terminateWindowsRun(pid, receipt.started);
+      if (outcome === "refused") {
+        throw new Error(`${label} stop refused for pid ${pid}`);
+      }
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && alive(pid) && windowsRunHolds(pid, receipt.started)) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (alive(pid) && windowsRunHolds(pid, receipt.started)) {
+      throw new Error(`${label} (${pid}) still holds after ${timeoutMs}ms`);
+    }
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && alive(pid)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (alive(pid)) {
+    throw new Error(`${label} (${pid}) remained alive after ${timeoutMs}ms`);
+  }
+}
+
 /** A Node program, `probe.js`, that writes whether it has a console window a person could see, then runs on. */
 function writeProbe(dir: string, ownerPort?: number): void {
   const koffi = createRequire(import.meta.url)
@@ -263,7 +306,10 @@ try {
   preGrandStarted = preBirth ?? "";
   const preStarted = await windowsJobs.lead(preChild.pid);
   preChild.stdin.end();
-  await exited;
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+  if (preChild.exitCode === null && preChild.signalCode === null) {
+    throw new Error("standInApp preChild failed to retire");
+  }
   const checkJobs = new WindowsJobs();
   adoptedGrandchild = Boolean(preStarted && checkJobs.adopt(preChild.pid, preStarted) && checkJobs.members()?.get(preChild.pid)?.includes(preGrand));
 } finally {
@@ -286,7 +332,7 @@ try {
     for (const socket of ownerSockets) socket.destroy();
     ownerServer.close();
   }
-  if (preChild.exitCode === null && preChild.signalCode === null && !preChildError) {
+  if (preChild.exitCode === null && preChild.signalCode === null) {
     throw new Error("standInApp preChild failed to retire");
   }
   if (stopRefused) throw new Error("standInApp failed to terminate preGrand");
@@ -519,18 +565,23 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       try {
         if (grandchild > 0 && grandchildBirth) {
           stopOutcome = terminateWindowsRun(grandchild, grandchildBirth);
-          await expect
-            .poll(() => (alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false))
-            .toBe(false);
+          await awaitDetachedStop({
+            pid: grandchild,
+            started: grandchildBirth,
+            label: "adoption grandchild",
+            alreadyStopped: true,
+          });
           grandStillHolds = alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false;
         }
       } finally {
         try {
           ownerDrained = await closeOwnerSockets(server, sockets);
-          if (spawnedGrandPid > 0 && !grandchildBirth) {
-            await expect.poll(() => alive(spawnedGrandPid), { timeout: 10_000 }).toBe(false);
-          } else if (spawnedGrandPid === 0 && !grandLaunchError) {
-            expect(grandLaunchError).toBeTruthy();
+          if (!grandchildBirth) {
+            await awaitDetachedStop({
+              pid: spawnedGrandPid,
+              error: grandLaunchError,
+              label: "adoption grandchild spawn",
+            });
           }
         } finally {
           try {
@@ -764,13 +815,20 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
         const gateHolders = result
           ? await findFolderHolders([dir], { protectDescendants: false })
           : undefined;
-        const bashHolders =
+        const byPidAtRelease = new Map(
+          (tableAtRelease ?? []).filter((r) => !r.exited).map((r) => [r.pid, r]),
+        );
+        const gateReaders =
           gateHolders?.status === "checked"
-            ? gateHolders.holders.filter((h) => /bash/i.test(h.name))
+            ? gateHolders.holders.filter(
+                (h) =>
+                  h.pid !== pid &&
+                  h.name.toLowerCase() === "bash.exe" &&
+                  descendsFrom(h.pid, pid, byPidAtRelease),
+              )
             : [];
-        const gateReaders = bashHolders.filter((bh) => bh.pid !== pid);
         const verifiedMembers = membersAtRelease.filter((memberPid) => {
-          const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
+          const row = byPidAtRelease.get(memberPid);
           return Boolean(
             row?.started?.match(/^win:\d+$/) &&
               row.jobs?.some((j) => j.group === pid && j.started === result?.started),
@@ -779,7 +837,7 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
         const bashVerified =
           gateReaders.length > 0 &&
           gateReaders.every((bh) => {
-            const row = tableAtRelease?.find((r) => r.pid === bh.pid && !r.exited);
+            const row = byPidAtRelease.get(bh.pid);
             return Boolean(
               bh.started.match(/^win:\d+$/) &&
                 row?.started === bh.started &&
@@ -855,21 +913,22 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
         ownerDrained = await closeOwnerSockets(grandOwner, grandOwnerSockets);
       } finally {
         if (grand?.started) {
-          if (alive(grand.pid)) terminateWindowsRun(grand.pid, grand.started);
-          await expect
-            .poll(() => (alive(grand.pid) ? windowsRunHolds(grand.pid, grand.started) : false))
-            .toBe(false);
+          await awaitDetachedStop({
+            pid: grand.pid,
+            started: grand.started,
+            label: "Pi grand",
+          });
         } else {
           expect(existsSync(spawnFile)).toBe(true);
           const spawned = JSON.parse(readFileSync(spawnFile, "utf8")) as {
             pid?: number;
             error?: string;
           };
-          if (spawned.pid) {
-            await expect.poll(() => alive(spawned.pid ?? 0), { timeout: 10_000 }).toBe(false);
-          } else {
-            expect(spawned.error).toBeTruthy();
-          }
+          await awaitDetachedStop({
+            pid: spawned.pid,
+            error: spawned.error,
+            label: "Pi grand spawn",
+          });
         }
       }
       expect(ownerDrained).toBe(true);
@@ -1015,15 +1074,25 @@ setInterval(() => {}, 1000);
         if (prevSystemRoot === undefined) delete process.env.SystemRoot;
         else process.env.SystemRoot = prevSystemRoot;
         await closeOwnerSockets(capOwner, capSockets);
-        for (const f of [heldFile, openFile, holdSpawnFile]) {
-          if (existsSync(f)) {
-            const info = JSON.parse(readFileSync(f, "utf8")) as { pid?: number; error?: string };
-            if (info.pid) {
-              await expect.poll(() => alive(info.pid ?? 0), { timeout: 10_000 }).toBe(false);
-            } else if (f === holdSpawnFile) {
-              expect(info.error).toBeTruthy();
-            }
-          }
+        if (existsSync(heldFile)) {
+          const info = JSON.parse(readFileSync(heldFile, "utf8")) as { pid?: number };
+          await awaitDetachedStop({ pid: info.pid, label: "cap heldChild" });
+        }
+        if (existsSync(openFile)) {
+          const info = JSON.parse(readFileSync(openFile, "utf8")) as { pid?: number };
+          await awaitDetachedStop({ pid: info.pid, label: "cap holdOpen" });
+          expect(existsSync(holdSpawnFile)).toBe(true);
+        }
+        if (existsSync(holdSpawnFile)) {
+          const info = JSON.parse(readFileSync(holdSpawnFile, "utf8")) as {
+            pid?: number;
+            error?: string;
+          };
+          await awaitDetachedStop({
+            pid: info.pid,
+            error: info.error,
+            label: "cap holdChild spawn",
+          });
         }
         capJobs.disposeAll();
       }
@@ -1254,9 +1323,12 @@ setInterval(() => {}, 1000);
           if (alive(left.pid)) {
             stopOutcome = terminateWindowsRun(left.pid, left.started);
           }
-          await expect
-            .poll(() => (alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false))
-            .toBe(false);
+          await awaitDetachedStop({
+            pid: left.pid,
+            started: left.started,
+            label: "outliving left",
+            alreadyStopped: true,
+          });
           const stillHolding = alive(left.pid) ? windowsRunHolds(left.pid, left.started) : false;
           if (stopOutcome !== undefined) {
             expect(["sent", "gone"]).toContain(stopOutcome);
@@ -1266,9 +1338,13 @@ setInterval(() => {}, 1000);
           expect(existsSync(join(dir, "left.json.spawn"))).toBe(true);
           const spawned = JSON.parse(readFileSync(join(dir, "left.json.spawn"), "utf8")) as {
             pid?: number;
+            error?: string;
           };
-          expect(spawned.pid).toBeGreaterThan(0);
-          await expect.poll(() => alive(spawned.pid ?? 0), { timeout: 10_000 }).toBe(false);
+          await awaitDetachedStop({
+            pid: spawned.pid,
+            error: spawned.error,
+            label: "outliving left spawn",
+          });
         }
       }
       expect(ownerDrained).toBe(true);
@@ -1330,16 +1406,15 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
       expect(alive(connectedPid)).toBe(true);
     } finally {
       drained = await closeOwnerSockets(owner, sockets);
-      const targetPid = connectedPid || spawnedPid;
-      if (targetPid > 0) {
-        await expect.poll(() => alive(targetPid), { timeout: 10_000 }).toBe(false);
-      } else {
-        expect(launchError).toBeTruthy();
-      }
+      await awaitDetachedStop({
+        pid: connectedPid || spawnedPid,
+        error: launchError,
+        label: "early-setup connected",
+      });
     }
     expect(drained).toBe(true);
 
-    // Also verify early setup failure BEFORE the detached child connects cleans up by spawn receipt.
+    // Also verify early setup failure BEFORE the detached child connects cleans up deterministically.
     const preSockets = new Set<Socket>();
     let preConnectedPid = 0;
     const preOwner = await listen((socket) => {
@@ -1350,16 +1425,19 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
       });
       socket.on("close", () => preSockets.delete(socket));
     });
+    const connectGate = join(dir, "connect.gate");
     const delayedScript = join(dir, "detached-delayed.js");
     writeFileSync(
       delayedScript,
-      `setTimeout(() => {
+      `const fs = require("node:fs");
+const t = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(connectGate)})) return;
+  clearInterval(t);
   const os = require("node:net").connect(${preOwner.port}, "127.0.0.1", () => { os.write(String(process.pid) + "\\n"); });
   os.on("end", () => process.exit(0));
   os.on("close", () => process.exit(0));
   os.on("error", () => process.exit(0));
-}, 250);
-setInterval(() => {}, 1000);
+}, 20);
 `,
     );
     const preLauncher = spawn(
@@ -1387,15 +1465,16 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
       const [preCode] = await once(preLauncher, "exit");
       expect(preCode).toBe(1);
       await expect.poll(() => preSpawnedPid, { timeout: 10_000 }).toBeGreaterThan(0);
+      expect(preSockets.size).toBe(0);
       expect(preConnectedPid).toBe(0);
     } finally {
       preDrained = await closeOwnerSockets(preOwner, preSockets);
-      const targetPid = preConnectedPid || preSpawnedPid;
-      if (targetPid > 0) {
-        await expect.poll(() => alive(targetPid), { timeout: 10_000 }).toBe(false);
-      } else {
-        expect(preLaunchError).toBeTruthy();
-      }
+      writeFileSync(connectGate, "go");
+      await awaitDetachedStop({
+        pid: preConnectedPid || preSpawnedPid,
+        error: preLaunchError,
+        label: "early-setup pre-connection",
+      });
     }
     expect(preDrained).toBe(true);
   });
