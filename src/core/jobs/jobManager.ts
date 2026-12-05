@@ -229,8 +229,9 @@ export class JobManager {
         leading = windowsJobs
           .lead(pid)
           .then((started) => {
-            if (!started) return;
-            shellEnded = this.options.shellGroups?.add(pid, input.ownerId, started);
+            const groupStarted = started ?? windowsJobs.started(pid);
+            if (!groupStarted) return;
+            shellEnded = this.options.shellGroups?.add(pid, input.ownerId, groupStarted);
             if (childExited) shellEnded?.();
           })
           .catch(() => {});
@@ -289,6 +290,7 @@ export class JobManager {
       });
       child.on("close", (code, signal) => {
         exited = true;
+        const endedAt = this.now();
         this.limited.delete(shellId);
         if (timer) clearTimeout(timer);
         this.jobs.delete(id);
@@ -301,22 +303,34 @@ export class JobManager {
           this.rows?.forget(id, input.ownerId);
         if (!becameJob) {
           const outcome = { kind: "done", exitCode: code, output: renderOutput(job.output) } as const;
-          if (leading) void leading.then(() => resolve(outcome));
-          else resolve(outcome);
+          if (!leading) {
+            resolve(outcome);
+            return;
+          }
+          const remainingMs = Math.max(0, (input.capMs ?? SYNC_CAP_MS) - (endedAt - startedAt));
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve(outcome);
+          };
+          const capWait = setTimeout(finish, remainingMs);
+          capWait.unref?.();
+          void leading.finally(() => {
+            clearTimeout(capWait);
+            finish();
+          });
           return;
         }
         if (job.stoppedBy) return;
-        const notifyExit = () =>
-          this.options.onExit({
-            jobId: id,
-            ownerId: input.ownerId,
-            command: input.command,
-            exitCode: code,
-            durationMs: this.now() - startedAt,
-            tail: renderOutput(job.output),
-          });
-        if (leading) void leading.then(notifyExit);
-        else notifyExit();
+        this.options.onExit({
+          jobId: id,
+          ownerId: input.ownerId,
+          command: input.command,
+          exitCode: code,
+          durationMs: endedAt - startedAt,
+          tail: renderOutput(job.output),
+        });
       });
 
       if (input.background) {

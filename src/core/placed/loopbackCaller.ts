@@ -4,7 +4,7 @@ import { hostPlatform } from "../platform";
 import { procOpenFiles, procPids, readLsof } from "./openFiles";
 import { descendsFrom, type ProcessReading, readProcesses } from "./processResources";
 import type { ShellGroup } from "./shellGroups";
-import { readWindowsLoopbackOwners } from "./windowsProcesses";
+import { readWindowsLoopbackOwnersWithBirth } from "./windowsProcesses";
 
 /**
  * Who asked over a loopback connection this app accepted, as the system
@@ -142,11 +142,13 @@ export async function loopbackCaller(
     return { status: "unsupported" };
   if (!Number.isSafeInteger(ends.clientPort) || !Number.isSafeInteger(ends.serverPort))
     return { status: "unreadable" };
+  const winPeers =
+    platform === "win32" ? readWindowsLoopbackOwnersWithBirth(ends) : undefined;
   const peers =
     platform === "darwin"
       ? await lsofPeers(ends)
       : platform === "win32"
-        ? readWindowsLoopbackOwners(ends)
+        ? winPeers?.map((peer) => peer.pid) ?? null
         : await procPeers(ends);
   if (!peers || peers.length === 0) return { status: "unreadable" };
   const rows = await readProcesses();
@@ -154,8 +156,12 @@ export async function loopbackCaller(
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const appPid = options.appPid ?? process.pid;
   const { shells } = options;
-  const answers = peers.map((pid) => {
+  const answers = peers.map((pid, index) => {
     const row = byPid.get(pid);
+    if (winPeers) {
+      const expected = winPeers[index]?.started;
+      if (!row || !expected || row.started !== expected) return undefined;
+    }
     if (row && shells && inCrewShell(row, byPid, shells)) return true;
     return descendsFrom(pid, appPid, byPid);
   });

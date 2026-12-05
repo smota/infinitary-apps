@@ -23,6 +23,7 @@ import { descendsFrom, readProcesses } from "./processResources";
 import { ShellGroups } from "./shellGroups";
 import {
   readWindowsLoopbackOwners,
+  readWindowsTable,
   terminateWindowsRun,
   WindowsJobs,
   windowsJobs,
@@ -139,18 +140,42 @@ async function bundleStandInApp(dir: string): Promise<string> {
   const entry = join(dir, "standInApp.ts");
   writeFileSync(
     entry,
-    `import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
+    `import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
 import { readProcesses } from ${JSON.stringify(resolve(__dirname, "./processResources.ts"))};
 import { windowsFfiWorker } from ${JSON.stringify(resolve(__dirname, "./windowsFfiWorker.ts"))};
-import { windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
+import { WindowsJobs, windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
 const jobs = new JobManager({ onExit: () => {} });
 const outcome = await jobs.run({ ownerId: "task", command: process.argv[2] ?? "", cwd: process.argv[3] ?? "." });
+const jobsCount = windowsJobs.members()?.size ?? 0;
 const table = await readProcesses();
+// Prove actual worker adoption (not kernel inheritance) on a descendant running before lead().
+let adoptedGrandchild = false;
+const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});console.log(c.pid);process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+let preGrand = 0;
+try {
+  preGrand = await new Promise((res, rej) => {
+    let out = "";
+    preChild.stdout.on("data", (d) => { out += d.toString(); if (out.includes("\\n")) res(Number(out.trim())); });
+    preChild.once("exit", (c) => rej(new Error("preChild exited " + c)));
+  });
+  const preStarted = await windowsJobs.lead(preChild.pid);
+  const exited = once(preChild, "exit");
+  preChild.stdin.end();
+  await exited;
+  const checkJobs = new WindowsJobs();
+  adoptedGrandchild = Boolean(preStarted && checkJobs.adopt(preChild.pid, preStarted) && checkJobs.members()?.get(preChild.pid)?.includes(preGrand));
+} finally {
+  if (preGrand > 0) try { process.kill(preGrand); } catch {}
+  try { preChild.kill(); } catch {}
+}
 console.log(JSON.stringify({
   outcome,
-  jobs: windowsJobs.members()?.size ?? 0,
+  jobs: jobsCount,
   workerTableCount: table?.length ?? 0,
-  workerCalls: windowsFfiWorker.tableStats()?.calls ?? 0,
+  workerNativeAttempts: windowsFfiWorker.tableStats()?.nativeAttempts ?? 0,
+  adoptedGrandchild,
 }));
 process.exit(0);
 `,
@@ -289,18 +314,25 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const grandchild = Number(await first);
     expect(grandchild).toBeGreaterThan(0);
     const leader = child.pid ?? 0;
-    const started = await windowsJobs.lead(leader);
-    expect(started).toMatch(/^win:\d+$/);
-    child.stdin?.end();
-    await once(child, "exit");
+    const restarted = new WindowsJobs();
+    let started: string | undefined;
     try {
-      const restarted = new WindowsJobs();
+      started = await windowsJobs.lead(leader);
+      expect(started).toMatch(/^win:\d+$/);
+      const leaderExited = once(child, "exit");
+      child.stdin?.end();
+      await leaderExited;
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
-      process.kill(grandchild);
+      try {
+        process.kill(grandchild);
+      } catch {}
     }
-    await expect.poll(() => windowsJobs.exists(leader)).toBe(false);
+    await expect
+      .poll(() => (windowsJobs.members()?.has(leader) ?? false) || (restarted.members()?.has(leader) ?? false))
+      .toBe(false);
+    expect(new WindowsJobs().adopt(leader, started ?? "")).toBe(false);
   });
 
   it("refuses the crew a program its Git Bash shell left running after the shell ended", async () => {
@@ -448,10 +480,11 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     expect({ code, ...parsed }).toMatchObject({
       code: 0,
       jobs: 1,
+      adoptedGrandchild: true,
       outcome: { kind: "done", exitCode: 0, output: "started" },
     });
     expect(parsed.workerTableCount).toBeGreaterThan(0);
-    expect(parsed.workerCalls).toBeGreaterThanOrEqual(1);
+    expect(parsed.workerNativeAttempts).toBeGreaterThanOrEqual(1);
     await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
     const left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
       pid: number;
@@ -488,9 +521,12 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const secondRows = await readProcesses();
     expect(secondRows?.length).toBeGreaterThan(0);
     const secondStats = windowsFfiWorker.tableStats();
-    expect(firstStats?.calls).toBeGreaterThanOrEqual(1);
+    expect(firstStats?.nativeAttempts).toBeGreaterThanOrEqual(1);
     expect(secondStats?.calls).toBe((firstStats?.calls ?? 0) + 1);
+    expect(secondStats?.nativeAttempts).toBe((firstStats?.nativeAttempts ?? 0) + 1);
     expect(secondStats?.allocations).toBe(firstStats?.allocations);
+    const directTable = await readWindowsTable();
+    expect(directTable?.find((row) => row.pid === pid)?.started).toMatch(/^win:\d+$/);
     expect(terminateWindowsRun(pid, "win:1")).toBe("gone");
     expect(terminateWindowsRun(4, "win:1")).toBe("refused");
     expect(alive(pid)).toBe(true);

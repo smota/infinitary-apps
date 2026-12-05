@@ -128,6 +128,7 @@ type Native = {
   ) => number;
   closeHandle: (handle: Handle) => number;
   terminateProcess: (process: Handle, exitCode: number) => number;
+  systemTimeAsFileTime: (filetime: Buffer) => void;
   currentProcess: () => Handle;
   resumeProcess: (process: Handle) => number;
   createJob: (attributes: null, name: string) => Handle;
@@ -157,6 +158,9 @@ function system(): Native {
     closeHandle: kernel32.func("int32_t __stdcall CloseHandle(void *handle)"),
     terminateProcess: kernel32.func(
       "int32_t __stdcall TerminateProcess(void *process, uint32_t exitCode)",
+    ),
+    systemTimeAsFileTime: kernel32.func(
+      "void __stdcall GetSystemTimeAsFileTime(_Out_ void *filetime)",
     ),
     // i18n-exempt: a native function signature, never shown to a person.
     currentProcess: kernel32.func("void * __stdcall GetCurrentProcess()"),
@@ -198,6 +202,20 @@ export function readWindowsLoopbackOwners(ends: LoopbackPorts): number[] | null 
   } catch {
     return null;
   }
+}
+
+/** Loopback client owners paired with their verified birth stamp at read time. */
+export function readWindowsLoopbackOwnersWithBirth(
+  ends: LoopbackPorts,
+): Array<{ pid: number; started: string }> | null {
+  const pids = readWindowsLoopbackOwners(ends);
+  if (!pids) return null;
+  const bound: Array<{ pid: number; started: string }> = [];
+  for (const pid of pids) {
+    const started = withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION, birthOf);
+    if (started) bound.push({ pid, started });
+  }
+  return bound;
 }
 
 function withProcess<T>(pid: number, access: number, read: (process: Handle) => T): T | undefined {
@@ -408,9 +426,9 @@ export class WindowsJobs {
     let name: string | undefined;
     let birth: string | undefined;
     let createdJob: Handle | undefined;
-    let previousHandle: Handle | undefined;
+    let assignedAtFiletime = "0";
     try {
-      const { createJob, assign, closeHandle } = system();
+      const { createJob, assign, closeHandle, systemTimeAsFileTime } = system();
       birth = withProcess(
         pid,
         PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -422,6 +440,10 @@ export class WindowsJobs {
           // its job still holds a program; that job keeps its group, and the
           // new program leads none.
           if (held && jobMembers(held.handle)?.length !== 0) return undefined;
+          if (held) {
+            closeHandle(held.handle);
+            this.jobs.delete(pid);
+          }
           name = jobName(pid, born);
           const job = createJob(null, name);
           if (!job) return undefined;
@@ -432,8 +454,10 @@ export class WindowsJobs {
             closeHandle(job);
             return undefined;
           }
+          const ft = Buffer.alloc(8);
+          systemTimeAsFileTime(ft);
+          assignedAtFiletime = ft.readBigInt64LE(0).toString();
           createdJob = job;
-          previousHandle = held?.handle;
           return born;
         },
       );
@@ -447,23 +471,27 @@ export class WindowsJobs {
     const leaderBirth = birth;
     const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
     if (targets && targets.length === 0) {
-      if (previousHandle) system().closeHandle(previousHandle);
       this.jobs.delete(pid);
       this.jobs.set(pid, { handle: job, started: leaderBirth });
       return leaderBirth;
     }
     const adoption = (async () => {
       try {
-        const ok = await windowsFfiWorker.joinStarted(jobTitle, pid, leaderBirth, targets);
-        if (!ok) {
+        const status = await windowsFfiWorker.joinStarted(
+          jobTitle,
+          pid,
+          leaderBirth,
+          assignedAtFiletime,
+          targets,
+        );
+        // Retain known leader membership in this.jobs once AssignProcessToJobObject succeeded,
+        // while returning undefined if adoption failed or timed out so callers know adoption did not finish.
+        if (!this.jobs.has(pid)) {
+          this.jobs.set(pid, { handle: job, started: leaderBirth });
+        } else {
           system().closeHandle(job);
-          return undefined;
         }
-        if (previousHandle) system().closeHandle(previousHandle);
-        // Kept in the order made, which `groupsFromJobs` reads for nesting.
-        this.jobs.delete(pid);
-        this.jobs.set(pid, { handle: job, started: leaderBirth });
-        return leaderBirth;
+        return status === "adopted" ? leaderBirth : undefined;
       } finally {
         if (this.pending.get(pid)?.promise === adoption) this.pending.delete(pid);
       }
@@ -474,6 +502,8 @@ export class WindowsJobs {
 
   /** Find a job the app made before it restarted, while a program is still in it. */
   adopt(pid: number, started: string): boolean {
+    const inflight = this.pending.get(pid);
+    if (inflight) return inflight.started === started;
     if (this.jobs.get(pid)?.started === started) return true;
     try {
       const job = system().openJob(JOB_ACCESS, 0, jobName(pid, started));
@@ -535,8 +565,19 @@ export async function readWindowsProcesses(
   if (!rows || !lists) return null;
   const groups = groupsFromJobs(lists);
   for (const row of rows) {
-    row.group = groups.get(row.pid) ?? 0;
-    const started = row.group ? jobs.started(row.group) : undefined;
+    const group = groups.get(row.pid);
+    if (!group) {
+      row.group = 0;
+      continue;
+    }
+    // Verify the process at `row.pid` still has `row.started` so a PID reused between
+    // the worker table read and `jobs.members()` is never misattributed to the job.
+    if (row.started && windowsRunHolds(row.pid, row.started) !== true) {
+      row.group = 0;
+      continue;
+    }
+    row.group = group;
+    const started = jobs.started(group);
     if (started) row.groupStarted = started;
   }
   return rows;

@@ -29,7 +29,7 @@ import { type ProcessReading, readProcesses, readReceiptProcess } from "./proces
 import { processRoots } from "./processRoots";
 import { memoryMarginBytes, pressureBlocksAdmission, resourceCapacity } from "./resourceCapacity";
 import type { CpuWindow, ProcessWindow } from "./resourceSampler";
-import { windowsJobs } from "./windowsProcesses";
+import { windowsJobs, windowsRunHolds } from "./windowsProcesses";
 
 const heldSchema = z.object({
   id: z.string().uuid(),
@@ -616,13 +616,18 @@ export class LoadLine {
       throw new Error(
         `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
       );
-    if (
-      row.group !== row.pid &&
-      (await this.jobs()?.lead(row.pid, row.started)) === row.started
-    ) {
+    let awaitedLead = false;
+    if (row.group !== row.pid) {
+      awaitedLead = true;
+      if ((await this.jobs()?.lead(row.pid, row.started)) === row.started) row.group = row.pid;
+    }
+    if (awaitedLead) {
       this.check();
       if (this.leavesForMove(taskId, row.pid, row.started)) throw this.moveRefusal();
-      row.group = row.pid;
+      if (most !== undefined && demand.memoryBytes > most && !this.options.overridden?.(taskId))
+        throw new Error(
+          `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
+        );
     }
     if (row.group !== row.pid)
       throw new Error(
@@ -636,10 +641,13 @@ export class LoadLine {
         ? byPid.get(input.caller ?? 0)
         : undefined;
     const parentRow = row.parent === ADOPTER_PID ? undefined : (byPid.get(row.parent) ?? named);
-    const caller =
-      parentRow && !parentRow.exited
-        ? { pid: parentRow.pid, started: parentRow.started }
-        : undefined;
+    const callerAlive =
+      parentRow &&
+      !parentRow.exited &&
+      (!awaitedLead ||
+        hostPlatform() !== "win32" ||
+        windowsRunHolds(parentRow.pid, parentRow.started) !== false);
+    const caller = callerAlive ? { pid: parentRow.pid, started: parentRow.started } : undefined;
     const existing = this.held.find((held) => held.pid === row.pid && held.started === row.started);
     if (existing) {
       if (
