@@ -4,7 +4,6 @@ import { type FreezeLine, FreezeRecorder } from "@core/freeze/freezeRecorder";
 import { armWatchdog } from "@core/freeze/watchdog";
 import { Scheduler } from "@core/orchestrator/scheduler";
 import { appPathsFor } from "@core/paths";
-import { readWindowsTable } from "@core/placed/windowsProcesses";
 import { ScheduleStore } from "@core/storage/scheduleStore";
 import { git } from "@core/workspace/git";
 import * as gitProcess from "@core/workspace/gitProcess";
@@ -402,6 +401,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
     const healthy = await makeRepo(11, false);
     const hung = await makeRepo(12, false);
     const hungTwo = await makeRepo(14, false);
+    const hungRuleApply = await makeRepo(23, false);
+    const hungSettingsApply = await makeRepo(24, false);
     const slowTwo = await makeRepo(15, false);
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-abandon-ws-")));
     const db = freshDatabase();
@@ -423,6 +424,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
     let releaseHung: (() => void) | undefined;
     let releaseDirectHung: (() => void) | undefined;
     let releaseHungTwoRetry: (() => void) | undefined;
+    let releaseHungRuleApplyRetry: (() => void) | undefined;
+    let releaseHungSettingsApplyRetry: (() => void) | undefined;
     let onHungFirstCallStarted: (() => void) | undefined;
     const hungFirstCallStarted = new Promise<void>((resolve) => {
       onHungFirstCallStarted = resolve;
@@ -431,12 +434,26 @@ describe("ProjectFileRules minute-pass stalls", () => {
     const directHungStarted = new Promise<void>((resolve) => {
       onDirectHungStarted = resolve;
     });
+    let onHungTwoRetryHeld: (() => void) | undefined;
+    const hungTwoRetryHeld = new Promise<void>((resolve) => {
+      onHungTwoRetryHeld = resolve;
+    });
+    let onHungRuleApplyRetryHeld: (() => void) | undefined;
+    const hungRuleApplyRetryHeld = new Promise<void>((resolve) => {
+      onHungRuleApplyRetryHeld = resolve;
+    });
+    let onHungSettingsApplyRetryHeld: (() => void) | undefined;
+    const hungSettingsApplyRetryHeld = new Promise<void>((resolve) => {
+      onHungSettingsApplyRetryHeld = resolve;
+    });
     let hungCalls = 0;
     let hungTwoCalls = 0;
+    let hungRuleApplyCalls = 0;
+    let hungSettingsApplyCalls = 0;
     let slowTwoCalls = 0;
     const reader = new ProjectFileRules({
       scheduler,
-      repositories: () => [hung, hungTwo, slowTwo, healthy],
+      repositories: () => [hung, hungRuleApply, hungSettingsApply, hungTwo, slowTwo, healthy],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 60,
       head: async (repoDir, fetch, signal) => {
@@ -455,6 +472,30 @@ describe("ProjectFileRules minute-pass stalls", () => {
               releaseDirectHung = resolve;
             });
           }
+        } else if (!seedPhase && repoDir === hungRuleApply.path) {
+          hungRuleApplyCalls += 1;
+          if (hungRuleApplyCalls === 1) {
+            await new Promise<void>((resolve) => {
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          } else if (hungRuleApplyCalls === 2) {
+            onHungRuleApplyRetryHeld?.();
+            await new Promise<void>((resolve) => {
+              releaseHungRuleApplyRetry = resolve;
+            });
+          }
+        } else if (!seedPhase && repoDir === hungSettingsApply.path) {
+          hungSettingsApplyCalls += 1;
+          if (hungSettingsApplyCalls === 1) {
+            await new Promise<void>((resolve) => {
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          } else if (hungSettingsApplyCalls === 2) {
+            onHungSettingsApplyRetryHeld?.();
+            await new Promise<void>((resolve) => {
+              releaseHungSettingsApplyRetry = resolve;
+            });
+          }
         } else if (!seedPhase && repoDir === hungTwo.path) {
           hungTwoCalls += 1;
           if (hungTwoCalls === 1) {
@@ -462,6 +503,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
               signal?.addEventListener("abort", () => resolve(), { once: true });
             });
           } else if (hungTwoCalls === 2) {
+            onHungTwoRetryHeld?.();
             // Hold `hungTwo`'s isolated slow retry in uncancellable metadata.
             await new Promise<void>((resolve) => {
               releaseHungTwoRetry = resolve;
@@ -496,29 +538,68 @@ describe("ProjectFileRules minute-pass stalls", () => {
     cleanups.push(() => {
       releaseHung?.();
       releaseDirectHung?.();
+      releaseHungRuleApplyRetry?.();
+      releaseHungSettingsApplyRetry?.();
       releaseHungTwoRetry?.();
       reader.stop();
     });
 
-    // Seed `hungTwo` with an enabled rule and applied settings, then push updates to both
-    // so both Apply entry points (`apply()` and `applySettings()`) can be verified after `stop()`.
-    writeFileSync(
-      join(hungTwo.path, ".infinitary", "settings.json"),
-      JSON.stringify({ scope: "Initial hungTwo scope." }),
+    // Seed `hungRuleApply` and `hungSettingsApply` with initial enabled rules/settings and push updates
+    // so each Apply route and `stop()` has its own independently confirmed held slow retry.
+    const initialHungRuleApplySha = await commitRule(
+      hungRuleApply.path,
+      23,
+      60,
+      "Initial hungRuleApply.",
     );
-    const initialHungTwoSha = await commitRule(hungTwo.path, 14, 60, "Initial hungTwo.");
-    await git(hungTwo.path, ["push", "-q", "origin", "main"]);
-    hungTwo.sha = initialHungTwoSha;
+    await git(hungRuleApply.path, ["push", "-q", "origin", "main"]);
+    hungRuleApply.sha = initialHungRuleApplySha;
+    await reader.read(hungRuleApply.id, { fetch: false });
+    const hungRuleApplyRecord = scheduler.fileRules(hungRuleApply.id)[0];
+    if (!hungRuleApplyRecord) throw new Error("Expected initial hungRuleApply rule");
+    scheduler.update(hungRuleApplyRecord.id, {}, { enable: true });
+    const updatedHungRuleApplySha = await commitRule(
+      hungRuleApply.path,
+      23,
+      60,
+      "Updated hungRuleApply.",
+    );
+    await git(hungRuleApply.path, ["push", "-q", "origin", "main"]);
+    hungRuleApply.sha = updatedHungRuleApplySha;
+
+    writeFileSync(
+      join(hungSettingsApply.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Initial hungSettingsApply scope." }),
+    );
+    const initialHungSettingsApplySha = await commitRule(
+      hungSettingsApply.path,
+      24,
+      60,
+      "Initial hungSettingsApply.",
+    );
+    await git(hungSettingsApply.path, ["push", "-q", "origin", "main"]);
+    hungSettingsApply.sha = initialHungSettingsApplySha;
+    await reader.read(hungSettingsApply.id, { fetch: false });
+    await reader.applySettings(hungSettingsApply.id, initialHungSettingsApplySha);
+    writeFileSync(
+      join(hungSettingsApply.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Updated hungSettingsApply scope." }),
+    );
+    const updatedHungSettingsApplySha = await commitRule(
+      hungSettingsApply.path,
+      24,
+      60,
+      "Updated hungSettingsApply.",
+    );
+    await git(hungSettingsApply.path, ["push", "-q", "origin", "main"]);
+    hungSettingsApply.sha = updatedHungSettingsApplySha;
+
+    // Seed `hungTwo` with an enabled rule so its initial commit is preserved until `stop()`.
+    const initialHungTwoSha = hungTwo.sha;
     await reader.read(hungTwo.id, { fetch: false });
-    await reader.applySettings(hungTwo.id, initialHungTwoSha);
     const hungTwoRule = scheduler.fileRules(hungTwo.id)[0];
     if (!hungTwoRule) throw new Error("Expected initial hungTwo rule");
     scheduler.update(hungTwoRule.id, {}, { enable: true });
-
-    writeFileSync(
-      join(hungTwo.path, ".infinitary", "settings.json"),
-      JSON.stringify({ scope: "Updated hungTwo scope." }),
-    );
     const updatedHungTwoSha = await commitRule(hungTwo.path, 14, 60, "Updated hungTwo.");
     await git(hungTwo.path, ["push", "-q", "origin", "main"]);
     hungTwo.sha = updatedHungTwoSha;
@@ -557,18 +638,27 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(updatedHealthySha);
-    // While `hungTwo`'s slow retry is still held and owned by the running `reader`,
-    // both rule Apply (`apply()`) and settings Apply (`applySettings()`) must complete
-    // without waiting for `releaseHungTwoRetry`.
-    await expect(reader.apply(hungTwoRule, updatedHungTwoSha)).resolves.toBe("applied");
-    await reader.applySettings(hungTwo.id, updatedHungTwoSha);
-    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(updatedHungTwoSha);
-    expect(appliedSettings.get(hungTwo.id)?.commit).toBe(updatedHungTwoSha);
+    // Confirm all three slow retries are independently held before testing each Apply route and `stop()`.
+    await hungRuleApplyRetryHeld;
+    await hungSettingsApplyRetryHeld;
+    await hungTwoRetryHeld;
 
-    // Stopping while `hungTwo`'s slow retry is held must also release its slot for direct reads.
+    // 1. Live rule Apply against its own confirmed held, still-owned slow retry.
+    await expect(reader.apply(hungRuleApplyRecord, updatedHungRuleApplySha)).resolves.toBe(
+      "applied",
+    );
+    expect(scheduler.fileRules(hungRuleApply.id)[0]?.source?.commit).toBe(updatedHungRuleApplySha);
+
+    // 2. Live settings Apply against its own confirmed held, still-owned slow retry.
+    await reader.applySettings(hungSettingsApply.id, updatedHungSettingsApplySha);
+    expect(appliedSettings.get(hungSettingsApply.id)?.commit).toBe(updatedHungSettingsApplySha);
+
+    // 3. `stop()` against `hungTwo`'s still-held slow retry must release its slot for direct reads.
     reader.stop();
     await reader.read(hungTwo.id, { fetch: false });
-    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(updatedHungTwoSha);
+    expect(reader.pending(hungTwoRule)).toMatchObject({ commit: updatedHungTwoSha });
+    releaseHungRuleApplyRetry?.();
+    releaseHungSettingsApplyRetry?.();
     releaseHungTwoRetry?.();
   });
 
@@ -1137,12 +1227,30 @@ describe("ProjectFileRules minute-pass stalls", () => {
         repo.sha,
       );
 
+      // Refused containment must surface as a typed GitWorkerFailureError and never an ordinary Error.
+      gitProcess.setGitWorkerFailContainmentForTest(true);
+      try {
+        await expect(
+          gitProcess.withBackgroundGitGate(
+            async () => {},
+            () =>
+              gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+                env: process.env,
+                maxBuffer: 1024 * 1024,
+              }),
+          ),
+        ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+      } finally {
+        gitProcess.setGitWorkerFailContainmentForTest(false);
+      }
+
       // Overlap in-flight work with worker termination and immediate replacement work with launch
-      // observation disabled so production child-PID ownership is exercised.
+      // observation disabled so production job containment is exercised.
       gitProcess.setGitProcessLaunchObserver(undefined);
-      const victimPidFile = join(scratchDir("infinitary-victim-pid-"), "pid.txt");
+      const victimDir = scratchDir("infinitary-victim-pid-");
+      const victimPidFile = join(victimDir, "pid.txt");
       const victimTmpFile = `${victimPidFile}.tmp`;
-      const victimBeforeMs = Date.now();
+      const victimStopFile = join(victimDir, "stop.txt");
       const victim = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
@@ -1150,9 +1258,10 @@ describe("ProjectFileRules minute-pass stalls", () => {
             process.execPath,
             [
               "-e",
-              "const fs = require('fs'); fs.writeFileSync(process.argv[1], String(process.pid)); fs.renameSync(process.argv[1], process.argv[2]); setTimeout(() => {}, 10000);",
+              "const fs = require('fs'); fs.writeFileSync(process.argv[1], String(process.pid)); fs.renameSync(process.argv[1], process.argv[2]); const t = setInterval(() => { if (fs.existsSync(process.argv[3])) process.exit(0); }, 25); setTimeout(() => { clearInterval(t); process.exit(0); }, 10000);",
               victimTmpFile,
               victimPidFile,
+              victimStopFile,
             ],
             {
               env: process.env,
@@ -1166,7 +1275,6 @@ describe("ProjectFileRules minute-pass stalls", () => {
       await expect
         .poll(() => existsSync(victimPidFile), { timeout: 5_000, interval: 10 })
         .toBe(true);
-      const victimAfterMs = Date.now();
       const victimPid = Number(readFileSync(victimPidFile, "utf8").trim());
       const isPidAlive = (pid: number) => {
         try {
@@ -1178,24 +1286,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       };
       let victimReaped = false;
       cleanups.push(() => {
-        if (victimReaped) return;
-        const owned =
-          process.platform === "win32"
-            ? readWindowsTable()?.some(
-                (row) =>
-                  row.pid === victimPid &&
-                  row.parent === process.pid &&
-                  row.bornMs !== undefined &&
-                  row.bornMs >= victimBeforeMs - 2_000 &&
-                  row.bornMs <= victimAfterMs + 2_000,
-              )
-            : true;
-        if (!owned) return;
-        try {
-          process.kill(victimPid);
-        } catch {
-          // Already exited.
-        }
+        if (!victimReaped) writeFileSync(victimStopFile, "stop");
       });
       expect(isPidAlive(victimPid)).toBe(true);
       const termination = gitProcess.terminateGitWorkerForTest();

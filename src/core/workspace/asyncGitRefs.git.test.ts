@@ -1,5 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, constants, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -522,19 +523,34 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     const reftableSha = await commitFile(reftableClone, "r.txt", "reftable\n", "reftable init");
     await git(reftableClone, ["push", "-q", "-u", "origin", "main"]);
     await git(reftableClone, ["remote", "set-head", "origin", "main"]);
-    expect(await workspace.dispatchBase(reftableClone, "origin", { fetch: false })).toEqual({
+    const reftableWorkerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      reftableWorkerLaunches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+    expect(
+      await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(reftableClone, "origin", { fetch: false }),
+      ),
+    ).toEqual({
       sha: reftableSha,
       ref: "origin/main",
       fetch: "none",
     });
+    if (process.platform === "win32") {
+      expect(reftableWorkerLaunches.length).toBeGreaterThan(0);
+      expect(reftableWorkerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
+    gitProcess.setGitProcessLaunchObserver(undefined);
   });
 
   it("defers to native Git when a disposable checkout becomes unreadable or refused", async () => {
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-refuse-")));
     const { clone, sha } = await initRemoteAndClone("main");
-    const reftableWorkerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    const workerLaunches: Array<{ inWorker: boolean | undefined }> = [];
     gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
-      reftableWorkerLaunches.push({ inWorker });
+      workerLaunches.push({ inWorker });
     });
     cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
     expect(
@@ -548,13 +564,23 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
     if (process.platform === "win32") {
-      expect(reftableWorkerLaunches.length).toBeGreaterThan(0);
-      expect(reftableWorkerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
+    // Corrupt HEAD so native Git refuses the checkout; worker dispatchBase must fail rather than returning warmed state.
+    writeFileSync(join(clone, ".git", "HEAD"), "invalid-head-content\n");
+    workerLaunches.length = 0;
+    await expect(
+      gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(clone, "origin", { fetch: false }),
+      ),
+    ).rejects.toThrow();
+    if (process.platform === "win32") {
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
     }
     gitProcess.setGitProcessLaunchObserver(undefined);
-    // Corrupt HEAD so native Git refuses the checkout; direct dispatchBase must fail rather than returning warmed state.
-    writeFileSync(join(clone, ".git", "HEAD"), "invalid-head-content\n");
-    await expect(workspace.dispatchBase(clone, "origin", { fetch: false })).rejects.toThrow();
 
     // Leading whitespace before `ref:` is also rejected by native Git and must fail on both paths.
     const { clone: wsHead, sha: wsSha } = await initRemoteAndClone("main");
@@ -774,7 +800,7 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ).toBeUndefined();
     }
 
-    // POSIX nonregular metadata file (FIFO / named pipe) must defer without blocking FS threads.
+    // POSIX nonregular metadata file (FIFO / named pipe) must defer before any writer unblocks it.
     if (typeof process.getuid === "function") {
       const { clone: fifoRepo, sha: fifoSha } = await initRemoteAndClone("main");
       await git(fifoRepo, ["pack-refs", "--all"]);
@@ -783,14 +809,40 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       const packedPath = join(fifoRepo, ".git", "packed-refs");
       rmSync(packedPath, { force: true });
       await execFileAsync("mkfifo", [packedPath]);
-      const startedAt = Date.now();
-      expect(
-        await tryResolveDispatchBaseFast(fifoRepo, "origin", {
-          objectsKey: fifoSnap.objectsKey,
-          oids: new Map([[fifoSha, fifoSnap.looseExists]]),
-        }),
-      ).toBeUndefined();
-      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      let settledBeforeWriter = false;
+      let fastResult: Awaited<ReturnType<typeof tryResolveDispatchBaseFast>> | "pending" =
+        "pending";
+      const fastPromise = tryResolveDispatchBaseFast(fifoRepo, "origin", {
+        objectsKey: fifoSnap.objectsKey,
+        oids: new Map([[fifoSha, fifoSnap.looseExists]]),
+      }).then((value) => {
+        settledBeforeWriter = true;
+        fastResult = value;
+      });
+      let unblockTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          fastPromise,
+          new Promise<void>((_resolve, reject) => {
+            unblockTimer = setTimeout(
+              () => reject(new Error("FIFO fast-path read blocked instead of deferring")),
+              1_000,
+            );
+          }),
+        ]);
+        expect(settledBeforeWriter).toBe(true);
+        expect(fastResult).toBeUndefined();
+      } finally {
+        if (unblockTimer) clearTimeout(unblockTimer);
+        // If a regression blocked `open`, briefly open a writer to unblock any stranded reader.
+        if (!settledBeforeWriter) {
+          const writer = await open(
+            packedPath,
+            constants.O_WRONLY | (constants.O_NONBLOCK ?? 0),
+          ).catch(() => undefined);
+          await writer?.close().catch(() => {});
+        }
+      }
     }
 
     // Malformed packed-refs line must defer rather than skipping.

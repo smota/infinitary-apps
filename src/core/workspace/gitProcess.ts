@@ -120,6 +120,12 @@ let launchObserver:
     ) => void)
   | undefined;
 let queuedObserver: ((args: readonly string[]) => void) | undefined;
+let failContainmentForTest = false;
+
+/** Test-only hook to simulate Windows worker job-containment refusal. */
+export function setGitWorkerFailContainmentForTest(fail: boolean): void {
+  failContainmentForTest = fail;
+}
 
 /**
  * Runs `fn` with a background pacing policy applied at the actual Git launch
@@ -212,6 +218,10 @@ export async function runGitProcess(
       { file, args, env: options.env, maxBuffer, timeoutMs, ownGroup },
       (reply) => {
         signal?.removeEventListener("abort", onAbort);
+        if ("workerFailure" in reply) {
+          entry.reject(new GitWorkerFailureError(reply.workerFailure));
+          return;
+        }
         if ("stdout" in reply) {
           resolve(reply.stdout);
           return;
@@ -410,15 +420,48 @@ function buildSubprocessError(cmd: string, payload: SubprocessErrorPayload): Err
 
 type WorkerReply =
   | { queued: number }
-  | { launched: number; at: number; pid?: number }
+  | { launched: number; at: number }
+  | { id: number; workerFailure: string }
   | { id: number; stdout: string }
   | { id: number; error: SubprocessErrorPayload };
+
+const GIT_WORKER_RUNNER_SOURCE = `
+const { spawn } = require("node:child_process");
+const runSubprocess = ${SUBPROCESS_RUNNER_SOURCE};
+const active = new Map();
+process.on("message", (msg) => {
+  if (!msg) return;
+  if (msg.cancel !== undefined) {
+    const cancel = active.get(msg.cancel);
+    if (cancel) cancel();
+    return;
+  }
+  const { id, file, args, env, maxBuffer, timeoutMs } = msg;
+  let settled = false;
+  const stop = runSubprocess(
+    {
+      spawn,
+      killGroup: () => {},
+      onLaunch: () => {
+        if (process.send) process.send({ launched: id, at: Date.now() });
+      },
+    },
+    { file, args, env, maxBuffer, timeoutMs, ownGroup: false },
+    (result) => {
+      settled = true;
+      active.delete(id);
+      if (process.send) process.send({ id, result });
+    },
+  );
+  if (!settled) active.set(id, stop);
+});
+`;
 
 const GIT_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
-const runSubprocess = ${SUBPROCESS_RUNNER_SOURCE};
-let containChild = () => {};
+const runnerSource = ${JSON.stringify(GIT_WORKER_RUNNER_SOURCE)};
+let containProcess = () => {};
 if (workerData && workerData.jobName && workerData.koffiPath) {
   const koffi = require(workerData.koffiPath);
   const kernel32 = koffi.load("kernel32.dll");
@@ -427,41 +470,105 @@ if (workerData && workerData.jobName && workerData.koffiPath) {
   const assignJob = kernel32.func("int32_t __stdcall AssignProcessToJobObject(void *job, void *process)");
   const getExitCode = kernel32.func("int32_t __stdcall GetExitCodeProcess(void *process, _Out_ uint32_t *code)");
   const closeHandle = kernel32.func("int32_t __stdcall CloseHandle(void *handle)");
-  const job = openJob(0x0001 | 0x0008, 0, workerData.jobName);
-  if (!job) {
-    throw new Error("Failed to open worker job object");
-  }
-  containChild = (pid) => {
-    if (pid === undefined) return;
+  containProcess = (pid, forceFail) => {
+    if (forceFail) {
+      if (pid !== undefined) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+      throw new Error("Simulated worker job containment refusal");
+    }
+    if (pid === undefined) {
+      throw new Error("Missing runner PID for job containment");
+    }
+    const job = openJob(0x0001 | 0x0008, 0, workerData.jobName);
+    if (!job) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+      throw new Error("Failed to open worker job object");
+    }
     const proc = openProc(0x1101, 0, pid);
     if (!proc) {
+      closeHandle(job);
       try { process.kill(pid, "SIGKILL"); } catch {}
-      throw new Error("Failed to open spawned Git child for job containment");
+      throw new Error("Failed to open spawned Git runner for job containment");
     }
     try {
       if (!assignJob(job, proc)) {
         const code = [0];
-        const stillActive = getExitCode(proc, code) && code[0] === 259;
+        const ok = getExitCode(proc, code);
+        const stillActive = !ok || code[0] === 259;
         if (stillActive) {
           try { process.kill(pid, "SIGKILL"); } catch {}
-          throw new Error("Failed to assign spawned Git child to worker job");
         }
+        throw new Error("Failed to assign Git runner to worker job");
       }
     } finally {
       closeHandle(proc);
+      closeHandle(job);
     }
   };
 }
+
+let runner;
+let runnerFailed;
+const inFlight = new Map();
 const active = new Map();
 let lastSpawnAt = 0;
 let paceQueue = Promise.resolve();
+
+function ensureContainedRunner(forceFail) {
+  if (forceFail) {
+    if (runner) {
+      try { runner.kill("SIGKILL"); } catch {}
+      runner = undefined;
+    }
+    containProcess(undefined, true);
+  }
+  if (runnerFailed) throw new Error(runnerFailed);
+  if (runner) return runner;
+  const child = spawn(process.execPath, ["-e", runnerSource], {
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+    env: process.env,
+    windowsHide: true,
+  });
+  try {
+    containProcess(child.pid, false);
+  } catch (caught) {
+    try { child.kill("SIGKILL"); } catch {}
+    throw caught;
+  }
+  child.on("message", (msg) => {
+    if (!msg) return;
+    if ("launched" in msg) {
+      const entry = inFlight.get(msg.launched);
+      if (entry) entry.onLaunched(msg.at);
+      return;
+    }
+    const entry = inFlight.get(msg.id);
+    if (!entry) return;
+    inFlight.delete(msg.id);
+    entry.onDone(msg.result);
+  });
+  const failRunner = (reason) => {
+    runnerFailed = reason;
+    if (runner === child) runner = undefined;
+    for (const [id, entry] of inFlight) {
+      inFlight.delete(id);
+      entry.onFailure(reason);
+    }
+  };
+  child.once("error", (caught) => failRunner((caught && caught.message) || String(caught)));
+  child.once("exit", (code) => failRunner("Git runner exited with code " + code));
+  runner = child;
+  return child;
+}
+
 parentPort.on("message", (msg) => {
   if (msg && msg.cancel !== undefined) {
     const cancel = active.get(msg.cancel);
     if (cancel) cancel();
     return;
   }
-  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch, observeQueue, paceMs } = msg;
+  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch, observeQueue, paceMs, failContainment } = msg;
   const isCancelled = () => cancelFlag && Atomics.load(cancelFlag, 0) !== 0;
   paceQueue = paceQueue.then(
     () =>
@@ -484,38 +591,61 @@ parentPort.on("message", (msg) => {
             resolveSlot();
             return;
           }
-          let settled = false;
           let slotReleased = false;
           const releaseSlot = () => {
             if (slotReleased) return;
             slotReleased = true;
             resolveSlot();
           };
-          const stop = runSubprocess(
-            {
-              spawn,
-              killGroup: () => {},
-              onLaunch: (pid) => {
-                containChild(pid);
-                lastSpawnAt = Date.now();
-                if (observeLaunch) {
-                  parentPort.postMessage({ launched: id, at: lastSpawnAt });
-                }
-                releaseSlot();
-              },
+          let containedRunner;
+          try {
+            containedRunner = ensureContainedRunner(Boolean(failContainment));
+          } catch (caught) {
+            releaseSlot();
+            parentPort.postMessage({
+              id,
+              workerFailure: (caught && caught.message) || String(caught),
+            });
+            return;
+          }
+          inFlight.set(id, {
+            onLaunched: (at) => {
+              lastSpawnAt = at;
+              if (observeLaunch) {
+                parentPort.postMessage({ launched: id, at: lastSpawnAt });
+              }
+              releaseSlot();
             },
-            { file, args, env, maxBuffer, timeoutMs, ownGroup: false },
-            (result) => {
-              settled = true;
+            onDone: (result) => {
               active.delete(id);
               releaseSlot();
               parentPort.postMessage(
                 "stdout" in result ? { id, stdout: result.stdout } : { id, error: result.error },
               );
             },
-          );
-          if (!settled) {
-            active.set(id, stop);
+            onFailure: (reason) => {
+              active.delete(id);
+              releaseSlot();
+              parentPort.postMessage({ id, workerFailure: reason });
+            },
+          });
+          active.set(id, () => {
+            try {
+              containedRunner.send({ cancel: id });
+            } catch {
+              // Runner exiting; onFailure will settle.
+            }
+          });
+          try {
+            containedRunner.send({ id, file, args, env, maxBuffer, timeoutMs });
+          } catch (caught) {
+            inFlight.delete(id);
+            active.delete(id);
+            releaseSlot();
+            parentPort.postMessage({
+              id,
+              workerFailure: (caught && caught.message) || String(caught),
+            });
           }
         };
         const delayMs = typeof paceMs === "number" ? paceMs : 45;
@@ -591,6 +721,10 @@ function ensureGitWorker(): GitWorkerHandle {
     pending.delete(reply.id);
     if (pending.size === 0) worker.unref();
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
+    if ("workerFailure" in reply) {
+      entry.reject(new GitWorkerFailureError(reply.workerFailure));
+      return;
+    }
     if ("stdout" in reply) {
       entry.resolve(reply.stdout);
       return;
@@ -625,7 +759,7 @@ function ensureGitWorker(): GitWorkerHandle {
       failAll(new GitWorkerFailureError(`Git worker exited unexpectedly with code ${code}`));
     } else {
       if (currentGitWorker === handle) currentGitWorker = undefined;
-      closeWindowsHandle(handle.jobHandle);
+      terminateAndCloseWindowsJob(handle.jobHandle);
       handle.jobHandle = undefined;
     }
   });
@@ -691,6 +825,7 @@ function runGitInWindowsWorker(
         observeLaunch: launchObserver !== undefined,
         observeQueue: queuedObserver !== undefined,
         paceMs,
+        failContainment: failContainmentForTest,
       });
     } catch (caught) {
       handle.pending.delete(id);
