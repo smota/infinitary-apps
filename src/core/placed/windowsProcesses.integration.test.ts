@@ -31,6 +31,7 @@ import {
 } from "./windowsProcesses";
 import { WINDOWS_FFI_WORKER_SOURCE, WORKER_CONSTANTS } from "./windowsFfiSource";
 import {
+  createNodeProcessSpawner,
   WINDOWS_FFI_NODE_BOOTSTRAP,
   WindowsFfiWorkerClient,
   windowsFfiWorker,
@@ -81,12 +82,15 @@ function start(source: string, cwd?: string): { child: ChildProcess; first: Prom
 }
 
 /** A loopback server that answers each connection's two ports. */
-async function listen(): Promise<{ port: number; next: () => Promise<Socket> }> {
+async function listen(
+  onConnection?: (socket: Socket) => void,
+): Promise<{ port: number; next: () => Promise<Socket> }> {
   const sockets: Socket[] = [];
   const waiting: ((socket: Socket) => void)[] = [];
   const server = createServer((socket) => {
     // A client this test ends resets its connection; that is not a failure.
     socket.on("error", () => {});
+    onConnection?.(socket);
     const wake = waiting.shift();
     if (wake) wake(socket);
     else sockets.push(socket);
@@ -107,7 +111,7 @@ async function listen(): Promise<{ port: number; next: () => Promise<Socket> }> 
 
 const HOLD = "process.stdin.resume();process.stdin.on('end',()=>process.exit(0));";
 const connect = (port: number) =>
-  `const s=require('node:net').connect(${port},'127.0.0.1',()=>console.log(process.pid));s.on('error',()=>{});`;
+  `const s=require('node:net').connect(${port},'127.0.0.1',()=>console.log(process.pid));s.on('close',()=>process.exit(0));s.on('error',()=>process.exit(0));`;
 
 function alive(pid: number): boolean {
   try {
@@ -364,7 +368,11 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
   });
 
   it("adopts a descendant already running before lead() is called", async () => {
-    const server = await listen();
+    const sockets = new Set<Socket>();
+    const server = await listen((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
     const koffiPath = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
     const { child, first } = start(
       `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8)))process.exit(1);console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
@@ -399,6 +407,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
           grandStillHolds = alive(grandchild) ? windowsRunHolds(grandchild, grandchildBirth) : false;
         }
       } finally {
+        for (const socket of sockets) socket.destroy();
         if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill();
@@ -775,64 +784,47 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(recoveredRows?.length).toBeGreaterThan(0);
       expect(spawnCount).toBe(6);
     } finally {
-      client.dispose();
-      for (const child of spawnedChildren) {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
+      try {
+        client.dispose();
+        for (const child of spawnedChildren) {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {}
+          }
         }
+        await Promise.race([
+          Promise.all(
+            spawnedChildren.map((child) =>
+              child.exitCode !== null || child.signalCode !== null
+                ? Promise.resolve()
+                : once(child, "exit").catch(() => undefined),
+            ),
+          ),
+          new Promise((resolve) => setTimeout(resolve, 5_000)),
+        ]);
+      } finally {
+        if (!creatorClosed) closeHandle(creatorJob);
       }
-      await Promise.all(
-        spawnedChildren.map((child) =>
-          child.exitCode !== null || child.signalCode !== null
-            ? Promise.resolve()
-            : once(child, "exit").catch(() => undefined),
-        ),
-      );
-      if (!creatorClosed) closeHandle(creatorJob);
     }
   });
 
-  it("settles a real Node spawn ENOENT immediately without waiting for timeout", async () => {
+  it("settles a real Node spawn ENOENT through createNodeProcessSpawner and recovers", async () => {
+    const koffiPath = createRequire(import.meta.url).resolve("koffi");
     const startedAt = Date.now();
-    const client = new WindowsFfiWorkerClient(5_000, {
-      spawn: () => {
-        const child = spawn("nonexistent-windows-ffi-binary-xyz", [], {
-          stdio: ["ignore", "ignore", "ignore", "ipc"],
-          windowsHide: true,
-        });
-        let exited = false;
-        let spawned = false;
-        const exitListeners: ((code: number | null) => void)[] = [];
-        const retire = (code: number | null): void => {
-          if (exited) return;
-          exited = true;
-          for (const listener of exitListeners) listener(code);
-        };
-        child.once("spawn", () => {
-          spawned = true;
-        });
-        child.once("exit", retire);
-        child.once("error", () => {
-          if (!spawned && child.pid === undefined) retire(null);
-        });
-        return {
-          pid: child.pid,
-          postMessage: () => {},
-          onMessage: (listener) => child.on("message", listener),
-          onExit: (listener) => {
-            exitListeners.push(listener);
-          },
-          kill: () => {
-            if (!exited && child.pid === undefined && !spawned) retire(null);
-          },
-        };
-      },
-    });
-    expect(await client.readTable()).toBeNull();
-    expect(Date.now() - startedAt).toBeLessThan(2_000);
-    client.dispose();
+    const client = new WindowsFfiWorkerClient(
+      5_000,
+      createNodeProcessSpawner(koffiPath, "nonexistent-windows-ffi-binary-xyz"),
+    );
+    try {
+      expect(await client.readTable()).toBeNull();
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      client.configureSpawner(createNodeProcessSpawner(koffiPath));
+      const rows = await client.readTable();
+      expect(rows?.length).toBeGreaterThan(0);
+    } finally {
+      client.dispose();
+    }
   });
 });
 

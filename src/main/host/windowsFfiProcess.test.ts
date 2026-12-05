@@ -68,7 +68,7 @@ describe("WindowsFfiWorkerClient + adapter retirement", () => {
     // Slot must still be held while firstChild has not emitted exit.
     expect(forked).toHaveLength(1);
 
-    await vi.waitFor(() => expect(killAttempts).toBeGreaterThanOrEqual(2));
+    await vi.waitFor(() => expect(killAttempts).toBe(2));
     firstChild.emit("exit", 1);
 
     await vi.waitFor(() => expect(forked).toHaveLength(2));
@@ -76,6 +76,26 @@ describe("WindowsFfiWorkerClient + adapter retirement", () => {
     secondChild.emit("message", { id: req.id, value: [] });
     expect(await second).toEqual([]);
     client.dispose();
+  });
+
+  it("keeps kill retry single-flight when dispose() is called while a retry is pending", async () => {
+    const stuck = new FakeUtilityChild();
+    stuck.killHandler = () => false;
+    nextFake.queue.push(stuck);
+
+    const client = new WindowsFfiWorkerClient(30, createWindowsFfiProcessSpawner("fake.js"));
+    const pending = client.readTable();
+    stuck.pid = 401;
+    stuck.emit("spawn");
+
+    expect(await pending).toBeNull();
+    expect(stuck.killCalls).toBe(1);
+    // Calling dispose() while a retry timer is pending replaces the timer rather than doubling it.
+    client.dispose();
+    expect(stuck.killCalls).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    expect(stuck.killCalls).toBe(3);
+    stuck.emit("exit", 1);
   });
 
   it("carries pending-launch kill through spawn and retires on exit", async () => {

@@ -69,10 +69,13 @@ function resolveKoffiPath(): string | undefined {
   }
 }
 
-function createNodeProcessSpawner(koffiPath: string): HostChildSpawner {
+export function createNodeProcessSpawner(
+  koffiPath: string,
+  execPath: string = process.execPath,
+): HostChildSpawner {
   return {
     spawn: (): WindowsFfiChildProcess => {
-      const child = spawn(process.execPath, ["-e", WINDOWS_FFI_NODE_BOOTSTRAP], {
+      const child = spawn(execPath, ["-e", WINDOWS_FFI_NODE_BOOTSTRAP], {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
         windowsHide: true,
         env: hostEnv(),
