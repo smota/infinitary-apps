@@ -7,6 +7,7 @@ import { buildIdentityOf } from "@core/helper/sourceBuild";
 import { watchRunStop } from "@core/helper/windowsTask";
 import { helperWords } from "@core/helper/words";
 import type { HostKeychain } from "@core/host";
+import { windowsFfiWorker } from "@core/placed/windowsFfiWorker";
 import { fseventsdHelperPath } from "@core/placed/fseventsdAutoRestart";
 import { dataFolderRefusal } from "@core/storage/dataFolderRefusal";
 import { keepDataFolderPrivate } from "@core/storage/ownerOnly";
@@ -22,6 +23,7 @@ import { hostProbes } from "./host/hostProbes";
 import { nativeStandbyLock } from "./host/nativeSecrets";
 import { createSetAsideProcessSpawner } from "./host/setAsideProcess";
 import { createTaskBrowserHost } from "./host/taskBrowser";
+import { createWindowsFfiProcessSpawner } from "./host/windowsFfiProcess";
 import { startOwnDisplay, xvfbFailedWords } from "./ownDisplay";
 import { openWindowOnReopen } from "./runReopen";
 import { onStopSignals } from "./stopSignals";
@@ -224,6 +226,12 @@ export function runWorkMode(args: readonly string[], mainDir: string): void {
         flavor: place.flavor,
       });
 
+  if (hostPlatform() === "win32") {
+    windowsFfiWorker.configureSpawner(
+      createWindowsFfiProcessSpawner(join(mainDir, "windowsFfiProcess.js")),
+    );
+    app.once("will-quit", () => windowsFfiWorker.dispose());
+  }
   void runCli(args, {
     version: app.getVersion(),
     // Which build this is, which its hello tells its home (docs/devices.md, "Matching the home's build").

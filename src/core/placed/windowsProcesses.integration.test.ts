@@ -28,7 +28,8 @@ import {
   WindowsJobs,
   windowsJobs,
 } from "./windowsProcesses";
-import { windowsFfiWorker } from "./windowsFfiWorker";
+import { WINDOWS_FFI_WORKER_SOURCE, WORKER_CONSTANTS } from "./windowsFfiSource";
+import { WindowsFfiWorkerClient, windowsFfiWorker } from "./windowsFfiWorker";
 import { readWorkingFolders } from "./workingFolders";
 
 // Each case starts two or three Node programs and reads the table a few times.
@@ -588,6 +589,98 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const exited = once(child, "exit");
     expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
     await exited;
+  });
+
+  it("kills a stalled FFI child process, reclaims its job handle, and recovers across repeated stalls", async () => {
+    const koffiMod = createRequire(import.meta.url)("koffi") as typeof import("koffi");
+    const koffiPath = createRequire(import.meta.url).resolve("koffi");
+    const k32 = koffiMod.load("kernel32.dll");
+    const createJob = k32.func("void * __stdcall CreateJobObjectW(void *attr, const char16_t *name)");
+    const openJob = k32.func(
+      "void * __stdcall OpenJobObjectW(uint32_t access, int32_t inherit, const char16_t *name)",
+    );
+    const closeHandle = k32.func("int32_t __stdcall CloseHandle(void *handle)");
+    const jobName = `Local\\infinitary-stall-recovery-${process.pid}-${Date.now()}`;
+    const creatorJob = createJob(null, jobName);
+    expect(creatorJob).toBeTruthy();
+
+    let spawnCount = 0;
+    const stallScript =
+      "const k=require(process.env.KOFFI_PATH).load('kernel32.dll');" +
+      "const h=k.func('void * __stdcall OpenJobObjectW(uint32_t a,int32_t i,const char16_t *n)')(0x001F,0,process.env.JOB_NAME);" +
+      "if(!h)process.exit(2);" +
+      "process.on('message',()=>{while(true){}});";
+    const normalScript =
+      "process.on('disconnect',()=>process.exit(0));" +
+      "const k=require(process.env.KOFFI_PATH);" +
+      "const p={postMessage:v=>process.send(v),onMessage:fn=>process.on('message',fn)};" +
+      "process.once('message',m=>new Function('port','koffiMod','C',m.source)(p,k,m.constants));";
+
+    const client = new WindowsFfiWorkerClient(150, {
+      spawn: () => {
+        spawnCount += 1;
+        const isStall = spawnCount <= 5;
+        const child = spawn(process.execPath, ["-e", isStall ? stallScript : normalScript], {
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          windowsHide: true,
+          env: hostEnv({ KOFFI_PATH: koffiPath, JOB_NAME: jobName }),
+        });
+        let exited = false;
+        const exitListeners: ((code: number | null) => void)[] = [];
+        child.once("exit", (code) => {
+          exited = true;
+          for (const listener of exitListeners) listener(code);
+        });
+        const stop = (): void => {
+          if (exited) return;
+          exited = true;
+          child.kill("SIGKILL");
+        };
+        if (!isStall) {
+          child.send({
+            source: WINDOWS_FFI_WORKER_SOURCE,
+            constants: WORKER_CONSTANTS,
+          });
+        }
+        return {
+          pid: child.pid,
+          postMessage: (message) => {
+            if (!exited && child.connected) child.send(message as never);
+          },
+          onMessage: (listener) => child.on("message", listener),
+          onExit: (listener) => {
+            exitListeners.push(listener);
+          },
+          kill: stop,
+        };
+      },
+    });
+
+    let creatorClosed = false;
+    try {
+      for (let i = 0; i < 5; i++) {
+        const status = await client.joinStarted(jobName, process.pid, "win:1", "1");
+        expect(status).toBe("unreadable");
+      }
+      closeHandle(creatorJob);
+      creatorClosed = true;
+      await expect
+        .poll(() => {
+          const reopened = openJob(0x0010, 0, jobName);
+          if (reopened) {
+            closeHandle(reopened);
+            return true;
+          }
+          return false;
+        })
+        .toBe(false);
+      const recoveredRows = await client.readTable();
+      expect(recoveredRows?.length).toBeGreaterThan(0);
+      expect(spawnCount).toBe(6);
+    } finally {
+      client.dispose();
+      if (!creatorClosed) closeHandle(creatorJob);
+    }
   });
 });
 

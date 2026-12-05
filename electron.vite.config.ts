@@ -83,6 +83,7 @@ export default defineConfig({
           // a runaway statement is stopped by killing it (src/core/sql/).
           sqlProcess: resolve(__dirname, "src/core/sql/sqlProcess.ts"),
           diskVolumeProcess: resolve(__dirname, "src/core/placed/diskVolumeProcess.ts"),
+          windowsFfiProcess: resolve(__dirname, "src/core/placed/windowsFfiProcess.ts"),
           recordProcess: resolve(__dirname, "src/core/recordReads/recordProcess.ts"),
           // The voice helper, a utility process that holds the Whisper model
           // (src/main/voice/voiceHelper.ts, docs/architecture.md section 8).
