@@ -120,10 +120,16 @@ function writeProbe(dir: string): void {
   writeFileSync(
     join(dir, "probe.js"),
     `const k=require(${JSON.stringify(koffi)});
-const GetConsoleWindow=k.load('kernel32.dll').func('void* __stdcall GetConsoleWindow()');
+const k32=k.load('kernel32.dll');
+const GetConsoleWindow=k32.func('void* __stdcall GetConsoleWindow()');
+const GetCurrentProcess=k32.func('void* __stdcall GetCurrentProcess()');
+const GetProcessTimes=k32.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)');
 const IsWindowVisible=k.load('user32.dll').func('int __stdcall IsWindowVisible(void* window)');
 const window=GetConsoleWindow();
-require('node:fs').writeFileSync(process.argv[2], JSON.stringify({pid:process.pid, visible: window ? IsWindowVisible(window)!==0 : false}));
+const c=Buffer.alloc(8);
+GetProcessTimes(GetCurrentProcess(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8));
+const started='win:'+c.readBigInt64LE(0).toString();
+require('node:fs').writeFileSync(process.argv[2], JSON.stringify({pid:process.pid, started, visible: window ? IsWindowVisible(window)!==0 : false}));
 setInterval(()=>{},1000);
 `,
   );
@@ -145,7 +151,7 @@ import { once } from "node:events";
 import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
 import { readProcesses } from ${JSON.stringify(resolve(__dirname, "./processResources.ts"))};
 import { windowsFfiWorker } from ${JSON.stringify(resolve(__dirname, "./windowsFfiWorker.ts"))};
-import { WindowsJobs, windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
+import { terminateWindowsRun, WindowsJobs, windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
 const jobs = new JobManager({ onExit: () => {} });
 const outcome = await jobs.run({ ownerId: "task", command: process.argv[2] ?? "", cwd: process.argv[3] ?? "." });
 const jobsCount = windowsJobs.members()?.size ?? 0;
@@ -154,12 +160,15 @@ const table = await readProcesses();
 let adoptedGrandchild = false;
 const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});console.log(c.pid);process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
 let preGrand = 0;
+let preGrandStarted = "";
 try {
   preGrand = await new Promise((res, rej) => {
     let out = "";
     preChild.stdout.on("data", (d) => { out += d.toString(); if (out.includes("\\n")) res(Number(out.trim())); });
     preChild.once("exit", (c) => rej(new Error("preChild exited " + c)));
   });
+  const preTable = await readProcesses();
+  preGrandStarted = preTable?.find((r) => r.pid === preGrand)?.started ?? "";
   const preStarted = await windowsJobs.lead(preChild.pid);
   const exited = once(preChild, "exit");
   preChild.stdin.end();
@@ -167,7 +176,7 @@ try {
   const checkJobs = new WindowsJobs();
   adoptedGrandchild = Boolean(preStarted && checkJobs.adopt(preChild.pid, preStarted) && checkJobs.members()?.get(preChild.pid)?.includes(preGrand));
 } finally {
-  if (preGrand > 0) try { process.kill(preGrand); } catch {}
+  if (preGrand > 0 && preGrandStarted) terminateWindowsRun(preGrand, preGrandStarted);
   try { preChild.kill(); } catch {}
 }
 console.log(JSON.stringify({
@@ -308,13 +317,15 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
 
   it("adopts a descendant already running before lead() is called", async () => {
     const server = await listen();
+    const koffiPath = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
     const { child, first } = start(
-      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
+      `const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const gp=k.func('void* __stdcall GetCurrentProcess()');const pt=k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)');const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8));console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
     );
     const leaderExited = once(child, "exit").catch(() => undefined);
-    const grandchild = Number(await first);
+    const [grandRaw, grandchildBirth] = (await first).split(" ");
+    const grandchild = Number(grandRaw);
     expect(grandchild).toBeGreaterThan(0);
-    const grandchildBirth = (await readWindowsTable())?.find((row) => row.pid === grandchild)?.started;
+    expect(grandchildBirth).toMatch(/^win:\d+$/);
     const leader = child.pid ?? 0;
     const restarted = new WindowsJobs();
     let started: string | undefined;
@@ -496,6 +507,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
     const left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
       pid: number;
+      started: string;
       visible: boolean;
     };
     try {
@@ -525,8 +537,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
       await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
     } finally {
-      const leftRow = (await readWindowsTable())?.find((row) => row.pid === left.pid);
-      if (leftRow?.started) terminateWindowsRun(left.pid, leftRow.started);
+      if (left.started) terminateWindowsRun(left.pid, left.started);
     }
   });
 

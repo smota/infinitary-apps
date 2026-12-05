@@ -259,9 +259,8 @@ describe("a Claude crewmate's shell on Windows", () => {
         return rows;
       },
       jobs: {
-        lead: (_pid, started, table) => {
-          receivedRows = table;
-          return started;
+        lead: () => {
+          throw new Error("expected leadOwn");
         },
         leadOwn: async (_pid, started, table) => {
           receivedRows = table;
@@ -272,6 +271,25 @@ describe("a Claude crewmate's shell on Windows", () => {
     expect(claimed).toBe(true);
     expect(readCount).toBe(1);
     expect(receivedRows).toBe(rows);
+  });
+
+  it("keeps the shell group owner when leadOwn retains the job with incomplete adoption", async () => {
+    const groups = new ShellGroups();
+    const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
+      appPid: WIN_APP,
+      platform: "win32",
+      read: async () => winRows(11208),
+      jobs: {
+        lead: () => undefined,
+        leadOwn: async (_pid, started) => (started ? { started, adopted: false } : undefined),
+      },
+    });
+    expect(claimed).toBe(true);
+    expect(groups.of(WIN_SHELL)).toEqual({
+      owner: "task-w",
+      shellEnded: false,
+      started: WIN_SHELL_BIRTH,
+    });
   });
 
   it("keeps nothing when the app did not start the program, or the job under its number still holds an earlier program", async () => {

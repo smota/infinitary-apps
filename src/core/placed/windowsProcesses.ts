@@ -126,6 +126,7 @@ type Native = {
     kernel: Buffer,
     user: Buffer,
   ) => number;
+  exitCodeProcess: (process: Handle, exitCode: number[]) => number;
   closeHandle: (handle: Handle) => number;
   terminateProcess: (process: Handle, exitCode: number) => number;
   systemTimeAsFileTime: (filetime: Buffer) => void;
@@ -154,6 +155,9 @@ function system(): Native {
     ),
     processTimes: kernel32.func(
       "int32_t __stdcall GetProcessTimes(void *process, _Out_ void *created, _Out_ void *exited, _Out_ void *kernel, _Out_ void *user)",
+    ),
+    exitCodeProcess: kernel32.func(
+      "int32_t __stdcall GetExitCodeProcess(void *process, _Out_ uint32_t *exitCode)",
     ),
     closeHandle: kernel32.func("int32_t __stdcall CloseHandle(void *handle)"),
     terminateProcess: kernel32.func(
@@ -286,7 +290,11 @@ export function windowsRunHolds(pid: number, birth: string): boolean | null {
     if (!process) return null;
     try {
       const born = birthOf(process);
-      return born === undefined ? null : born === birth;
+      if (born === undefined) return null;
+      if (born !== birth) return false;
+      const code = [0];
+      if (!native.exitCodeProcess(process, code)) return null;
+      return code[0] === 259;
     } finally {
       native.closeHandle(process);
     }
@@ -489,6 +497,7 @@ export class WindowsJobs {
           if (held) {
             closeHandle(held.handle);
             this.jobs.delete(pid);
+            this.registryVersion += 1;
           }
           name = jobName(pid, born);
           const job = createJob(null, name);
@@ -544,8 +553,7 @@ export class WindowsJobs {
         );
         const adopted = status === "adopted";
         if (!this.jobs.has(pid)) {
-          this.registryVersion += 1;
-      this.jobs.set(pid, {
+          this.jobs.set(pid, {
             handle: job,
             started: leaderBirth,
             adopted,
@@ -629,6 +637,7 @@ export class WindowsJobs {
       if (!entry || entry.started !== started) continue;
       closeHandle(entry.handle);
       this.jobs.delete(leader);
+      this.registryVersion += 1;
     }
   }
 
@@ -678,9 +687,8 @@ export async function readWindowsProcesses(
 ): Promise<ProcessReading[] | null> {
   const versionBefore = jobs.version();
   const result = await windowsFfiWorker.readTableWithJobs(jobs.activeSpecs());
-  if (!result) return null;
+  if (!result || jobs.version() !== versionBefore) return null;
   jobs.releaseEnded(result.endedLeaders);
-  if (jobs.version() !== versionBefore) return null;
   const groups = groupsFromJobs(new Map(result.lists));
   for (const row of result.rows) {
     const group = groups.get(row.pid) ?? 0;

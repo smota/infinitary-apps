@@ -376,8 +376,7 @@ function readTableWithJobs(activeJobs) {
           const row = byPid.get(pid);
           if (!row || !row.started) continue;
           const held = withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => birthOf(proc));
-          if (held === undefined) return null;
-          if (held !== row.started) continue;
+          if (held === undefined || held !== row.started) return null;
         }
         lists.push([jobSpec.leader, pids]);
       }

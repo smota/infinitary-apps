@@ -573,8 +573,6 @@ export class LoadLine {
     if (hold?.permitted && !hold.permitted())
       throw new Error("This task no longer has a load command.");
     this.check();
-    // A Windows leader's group is set below in the sampler's shared table too,
-    // which is what the job it now leads makes true for later readings.
     const row = rows?.find((row) => row.pid === input.pid);
     if (!row) {
       // The move may have been asked during the read; a claim not yet told to start leaves.
@@ -634,7 +632,7 @@ export class LoadLine {
         : false);
     if (needsAdoption && jobs) {
       awaitedLead = true;
-      if ((await jobs.lead(row.pid, row.started)) === row.started) group = row.pid;
+      group = (await jobs.lead(row.pid, row.started)) === row.started ? row.pid : 0;
     }
     if (awaitedLead) {
       if (hold?.signal?.aborted) throw new Error("The run's request ended.");
@@ -662,18 +660,17 @@ export class LoadLine {
         : undefined;
     const parentRow = row.parent === ADOPTER_PID ? undefined : (byPid.get(row.parent) ?? named);
     let caller: { pid: number; started: string } | undefined;
+    let callerEnded = false;
     if (parentRow && !parentRow.exited) {
       if (awaitedLead && hostPlatform() === "win32") {
         const holds = windowsRunHolds(parentRow.pid, parentRow.started);
         if (holds === false) {
-          this.left.add(`${row.pid}:${row.started}`);
-          throw new Error(CALLER_GONE);
-        }
-        if (holds === null) {
+          callerEnded = true;
+        } else if (holds === null) {
           return { state: "waiting", ahead: 0, reason: "unavailable" };
         }
       }
-      caller = { pid: parentRow.pid, started: parentRow.started };
+      if (!callerEnded) caller = { pid: parentRow.pid, started: parentRow.started };
     }
     const existing = this.held.find((held) => held.pid === row.pid && held.started === row.started);
     if (existing) {
@@ -683,7 +680,7 @@ export class LoadLine {
         existing.demand.memoryBytes !== demand.memoryBytes
       )
         throw new Error("This process group already declared a different hold.");
-      if (this.callerGone(existing, byPid)) {
+      if (callerEnded || this.callerGone(existing, byPid)) {
         this.left.add(`${row.pid}:${row.started}`);
         this.commit(
           this.held.filter((held) => held.id !== existing.id),
@@ -697,6 +694,10 @@ export class LoadLine {
           this.held.map((held) => (held.id === existing.id ? { ...held, caller } : held)),
         );
     } else {
+      if (callerEnded) {
+        this.left.add(`${row.pid}:${row.started}`);
+        throw new Error(CALLER_GONE);
+      }
       const place = this.keptPlace(taskId, demand);
       const held: Held = {
         id: randomUUID(),
