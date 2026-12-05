@@ -1686,7 +1686,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
         app2.app.evaluate(
           () =>
             (
-              globalThis as Record<
+              globalThis as unknown as Record<
                 string,
                 | Array<{
                     repo: string | undefined;

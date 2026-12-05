@@ -227,7 +227,7 @@ function createNodeFallbackSpawner(): GitRunnerSpawner {
         execArgv: [],
         stdio: ["ignore", "ignore", "ignore", "ipc"],
         windowsHide: true,
-      });
+      } as Parameters<typeof fork>[2]);
       let exited = false;
       const errorListeners: Array<(error: Error) => void> = [];
       let resolveSpawn: ((pid: number | undefined) => void) | undefined;

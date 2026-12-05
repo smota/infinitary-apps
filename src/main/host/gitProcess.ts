@@ -1,6 +1,40 @@
 import { hostEnv } from "@core/hostEnv";
-import type { GitRunnerProcess, GitRunnerSpawner } from "@core/workspace/gitProcess";
+import {
+  type GitRunnerProcess,
+  type GitRunnerSpawner,
+  setGitProcessLaunchObserver,
+} from "@core/workspace/gitProcess";
+import { settingFrom } from "@shared/envSettings";
 import { utilityProcess } from "electron";
+
+/** Registers the bounded Git launch trace in isolated dev probes without main-thread disk I/O. */
+export function registerGitLaunchTraceForTest(): void {
+  if (settingFrom(process.env, "GIT_LAUNCH_TRACE") !== "1") return;
+  const trace: Array<{
+    repo: string | undefined;
+    command: string | undefined;
+    isFetch: boolean;
+    inWorker: boolean;
+    inBackgroundGate: boolean;
+    caller: string | undefined;
+    timestampMs: number;
+  }> = [];
+  (globalThis as unknown as Record<string, unknown>).__infinitaryGitLaunches = trace;
+  setGitProcessLaunchObserver((args, _signal, timestampMs, inWorker, inBackgroundGate, caller) => {
+    if (trace.length >= 200) trace.shift();
+    const repo = args[0] === "-C" ? args[1] : undefined;
+    const command = args[0] === "-C" ? args[2] : args[0];
+    trace.push({
+      repo,
+      command,
+      isFetch: args.includes("fetch"),
+      inWorker: Boolean(inWorker),
+      inBackgroundGate: Boolean(inBackgroundGate),
+      caller,
+      timestampMs,
+    });
+  });
+}
 
 /**
  * Spawns the Windows background Git runner as an Electron utility process
