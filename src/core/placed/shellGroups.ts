@@ -30,17 +30,32 @@ export class ShellGroups {
   /** `open` says whether an owner's task is still open; absent, every owner's is. */
   constructor(private readonly open: (owner: string) => boolean = () => true) {}
 
+  /** Whether `owner`'s task is still open. */
+  isOpen(owner: string): boolean {
+    return this.open(owner);
+  }
+
+  /** Whether adding `group` for `owner` with `started` would overwrite a conflicting live owner. */
+  hasConflict(group: number, owner: string, started?: string): boolean {
+    const before = this.groups.get(group);
+    return Boolean(
+      before &&
+        before.owner !== owner &&
+        this.open(before.owner) &&
+        (!before.shellEnded || (before.started !== undefined && before.started === started)),
+    );
+  }
+
   /** A shell started leading `group` for `owner`, born at `started` when known; the answer marks its end. */
   add(group: number, owner: string, started?: string): () => void {
     // The system gives a number to a new group only once the old one is empty;
     // on Windows the app makes no job under a number whose old job still holds a program.
+    if (!this.open(owner)) {
+      throw new Error(`Cannot add shell group ${group} for closed task ${owner}`);
+    }
     const before = this.groups.get(group);
     if (before) {
-      if (
-        before.owner !== owner &&
-        this.open(before.owner) &&
-        (!before.shellEnded || (before.started !== undefined && before.started === started))
-      ) {
+      if (this.hasConflict(group, owner, started)) {
         throw new Error(`Shell group ${group} already belongs to open task ${before.owner}`);
       }
       this.owners.get(before.owner)?.delete(group);
@@ -128,7 +143,7 @@ export function shellGroupsOf(tasks: Pick<TaskService, "get" | "onChange">): She
  * everything the command starts is in.
  */
 export async function claimShellGroup(
-  groups: Pick<ShellGroups, "add">,
+  groups: Pick<ShellGroups, "add"> & Partial<Pick<ShellGroups, "isOpen" | "hasConflict">>,
   owner: string,
   pid: number,
   options: {
@@ -145,32 +160,39 @@ export async function claimShellGroup(
     };
   } = {},
 ): Promise<boolean> {
+  if (groups.isOpen && !groups.isOpen(owner)) return false;
   const platform = options.platform ?? hostPlatform();
   const rows = await (options.read ?? (platform === "win32" ? readWindowsTable : readProcesses))();
   if (!rows) return false;
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const row = byPid.get(pid);
   if (!row || row.exited) return false;
-  const matchesTaskLineage = (targetPid: number): boolean => {
+  const protectedRoots = processRoots.protected();
+  const matchesTaskLineage = (targetPid: number, requireOwnerRoot: boolean): boolean => {
+    if (protectedRoots.has(targetPid)) return false;
     const roots = options.taskRoots ?? processRoots.read();
-    const ownerRoots: number[] = [];
+    let matchedOwner = false;
     for (const [rootPid, rootOwner] of roots) {
-      if (rootOwner === owner) {
-        ownerRoots.push(rootPid);
-      } else if (descendsFrom(targetPid, rootPid, byPid) === true) {
-        return false;
+      const inSubtree = targetPid === rootPid || descendsFrom(targetPid, rootPid, byPid) === true;
+      if (!inSubtree) continue;
+      if (rootOwner !== owner) return false;
+      const expectedBirth = options.taskRoots ? undefined : processRoots.startedOf(rootPid);
+      const liveRoot = byPid.get(rootPid);
+      if (expectedBirth && (!liveRoot || liveRoot.exited || liveRoot.started !== expectedBirth)) {
+        continue;
       }
+      matchedOwner = true;
     }
-    return (
-      ownerRoots.length === 0 ||
-      ownerRoots.some((rootPid) => descendsFrom(targetPid, rootPid, byPid) === true)
-    );
+    return requireOwnerRoot ? matchedOwner : true;
   };
   if (platform === "win32") {
+    if (!row.started) return false;
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
-    if (!matchesTaskLineage(pid)) return false;
+    if (!matchesTaskLineage(pid, true)) return false;
+    if (groups.hasConflict?.(pid, owner, row.started)) return false;
     const result = await (options.jobs ?? windowsJobs).leadOwn(pid, row.started, rows);
     if (!result) return false;
+    if (groups.isOpen && !groups.isOpen(owner)) return false;
     try {
       groups.add(pid, owner, result.started);
     } catch {
@@ -183,7 +205,8 @@ export async function claimShellGroup(
     return false;
   if (!leader.started) return false;
   if (descendsFrom(leader.pid, options.appPid ?? process.pid, byPid) !== true) return false;
-  if (!matchesTaskLineage(leader.pid)) return false;
+  if (!matchesTaskLineage(leader.pid, false)) return false;
+  if (groups.hasConflict?.(leader.pid, owner, leader.started)) return false;
   try {
     groups.add(leader.pid, owner, leader.started);
   } catch {

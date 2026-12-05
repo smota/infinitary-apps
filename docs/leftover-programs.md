@@ -25,10 +25,10 @@ The working copy's retirement and the temporary folder's removal (`TaskTempFiles
 1. Each registered stop runs once, newest first, in its own process group with the host's environment, for at most a minute; the file is emptied first, so a close asked again runs none, and a stop that failed or did not finish is kept (see "What a close leaves").
    The task's keeps follow the stops: a merged or answered close leaves each job running, and any other close runs each keep's remove once, as a stop runs (see "A job the captain asked to keep").
 2. The app lists the programs that hold a file open under the working copy or the temporary folder, or work in one of them: through `lsof` on a Mac, `/proc` on Linux, and on Windows each program's working folder and program file as the system lists them (`src/core/placed/folderHolders.ts`).
-   On Windows, the sweep also includes programs still running in the closing task's birth-verified shell jobs (`ShellGroups.jobsForClose`, `ownedGroups`) even outside those folders, falling back to `"program"` if an optional image-name lookup fails; Mac and Linux stay folder-only.
+   On Windows, the sweep also includes programs still running in the closing task's birth-verified shell jobs (`ShellGroups.jobsForClose`, `ownedGroups`, using the full worker job membership `row.jobs` so nested jobs do not hide a member) even outside those folders, falling back to `"program"` if an optional image-name lookup fails; Mac and Linux stay folder-only.
    Only the names under those folders and those Windows job members' names are kept from what the system lists.
-   A reading cut short at its time limit counts as unreadable, never as a list with no holders.
-3. A holder is left alone when it is the app, one of its ancestors or anything the app started (a live task's shell commands among them), when it runs in a heavy-run group another live task declared (`docs/heavy-runs.md`), or when it was already running before the task started.
+   A process-table or job-membership reading cut short at its time limit counts as unreadable, never as a list with no holders; on Windows, if the folder reading times out while known job members were read, the sweep still ends those verified job members and keeps `holders` as `"unreadable"` without releasing closed job records.
+3. A holder is left alone when it is the app, one of its ancestors, a protected root, or anything the app started (a live task's shell commands among them — except that on Windows a verified member of the closing task's own closed shell jobs is ended even if its parent chain still reaches the app), when it belongs to any group or job another live task declared (`ownedElsewhere`, `docs/heavy-runs.md`), or when it was already running before the task started; explicit keeps follow their close-reason rules in step 1.
 4. Each other holder gets an end request, then a kill after five seconds; its birth is read before each signal, so a number the system gave a new program is never signalled.
    While the process table cannot be read, its birth is unconfirmed, so it gets no signal and counts as surviving (`endHolder`).
 5. One timeline line names each stop and program and how it went; its data carries the typed report (`leftoversReportSchema`, `src/shared/leftoverPrograms.ts`) under `leftoverPrograms`.
@@ -64,7 +64,7 @@ A report recorded while that warning is open is named in the next warning's noti
 The pressure notice offers no cleanup action.
 
 A close with no stops and no holders writes nothing.
-On Windows a holder is a program whose working folder or program file is under the task's folders, read from the system itself; Windows does not list which program holds a file open, so a program that only keeps a file there open is not found.
+On Windows a holder is a program whose working folder or program file is under the task's folders, or a program still running in one of the closing task's birth-verified shell jobs (`row.jobs`), read from the system itself; Windows does not list which program holds a file open, so a program outside those jobs that only keeps a file there open is not found.
 
 ## A job the captain asked to keep
 

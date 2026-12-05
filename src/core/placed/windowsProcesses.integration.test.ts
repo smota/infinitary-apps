@@ -21,6 +21,7 @@ import { endHolder, findFolderHolders } from "./folderHolders";
 import { JOURNAL_FILE, LoadLine } from "./loadLine";
 import { loopbackCaller } from "./loopbackCaller";
 import { descendsFrom, readProcesses } from "./processResources";
+import { processRoots } from "./processRoots";
 import { ShellGroups } from "./shellGroups";
 import {
   readWindowsLoopbackOwners,
@@ -546,6 +547,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       windowsHide: true,
     });
     children.push(child);
+    const releaseRoot = processRoots.add(child.pid ?? 0, "task");
     let output = "";
     child.stdout?.on("data", (chunk) => {
       output += chunk.toString();
@@ -553,6 +555,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     let left: number | undefined;
     try {
       const [code] = await once(child, "exit");
+      releaseRoot();
       expect({ code, output: output.trim() }).toEqual({ code: 0, output: "started" });
       const socket = await server.next();
       const ends = { clientPort: socket.remotePort ?? 0, serverPort: socket.localPort ?? 0 };
@@ -749,6 +752,27 @@ process.exit(0);
       const closeOutcome = await pendingRun;
       expect(closeOutcome.kind).toBe("done");
       expect(existsSync(markerFile)).toBe(false);
+
+      // Also verify killForOwner after background promotion disarms the still-pending leadOwn gate.
+      let releaseBg!: (value: { started: string; adopted: boolean }) => void;
+      spy.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseBg = resolve;
+          }),
+      );
+      const bgOutcome = await jobs.run({
+        ownerId: "task-bg",
+        command,
+        cwd: dir,
+        background: true,
+      });
+      expect(bgOutcome.kind).toBe("job");
+      await expect.poll(() => typeof releaseBg === "function", { timeout: 5_000 }).toBe(true);
+      jobs.killForOwner("task-bg");
+      releaseBg({ started: "win:1", adopted: true });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(existsSync(markerFile)).toBe(false);
     } finally {
       spy.mockRestore();
     }
@@ -781,6 +805,55 @@ process.exit(0);
       const [code] = await once(child, "exit");
       expect(code).not.toBe(0);
       expect(existsSync(markerFile)).toBe(false);
+
+      // Also verify revoking the grant while claimShellGroup awaits leadOwn refuses payload execution.
+      const shellGroups = new ShellGroups();
+      const liveChannel = await AxiChannel.open({
+        spawner: forkChildProcess(await bundleAxiProcess()),
+        binDir: AXI_BIN,
+        version: "9.9.9-test",
+        keysDir: join(dir, "keys-live"),
+        shellGroups,
+      });
+      let releaseLead!: (value: { started: string; adopted: boolean }) => void;
+      const leadSpy = vi.spyOn(windowsJobs, "leadOwn").mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseLead = resolve;
+          }),
+      );
+      try {
+        const liveGrant = liveChannel.grant("task-revoke", {});
+        const liveEnv = withCrewShell(hostEnv(liveGrant.env), { path: [AXI_BIN] });
+        const livePrefix = liveEnv.CLAUDE_CODE_SHELL_PREFIX ?? "";
+        const liveChild = spawn(
+          bash ?? "bash",
+          ["-c", `'${livePrefix}' 'echo ran > "${markerFile}"'`],
+          {
+            cwd: dir,
+            env: liveEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          },
+        );
+        children.push(liveChild);
+        const releaseRoot = processRoots.add(liveChild.pid ?? 0, "task-revoke");
+        try {
+          await expect
+            .poll(() => typeof releaseLead === "function", { timeout: 10_000 })
+            .toBe(true);
+          liveChannel.revoke("task-revoke");
+          releaseLead({ started: "win:1", adopted: true });
+          const [liveCode] = await once(liveChild, "exit");
+          expect(liveCode).not.toBe(0);
+          expect(existsSync(markerFile)).toBe(false);
+        } finally {
+          releaseRoot();
+        }
+      } finally {
+        leadSpy.mockRestore();
+        liveChannel.close();
+      }
     } finally {
       channel.close();
     }

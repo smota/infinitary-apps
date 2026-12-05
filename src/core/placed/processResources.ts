@@ -19,6 +19,8 @@ export type ProcessReading = {
    * group's own identity, whichever program holds the leader's number now.
    */
   groupStarted?: string;
+  /** On Windows, all birth-verified jobs this program belongs to in the current reading. */
+  jobs?: readonly { group: number; started: string }[];
   started: string;
   /** Wall-clock birth, at the stamp's whole-second precision or finer; absent when unreadable. */
   bornMs?: number;

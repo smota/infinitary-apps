@@ -556,11 +556,22 @@ export class AxiChannel {
             `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
           );
       }
-      if (hostPlatform() === "win32" && !kept) {
+      const stillLive =
+        this.byDigest.get(digestOf(key)) === grant && (groups ? groups.isOpen(grant.taskId) : true);
+      if (hostPlatform() === "win32" && (!kept || !stillLive)) {
         answer(
           failed(
             "Could not assign the Windows shell job for this task.",
             "SHELL_GROUP_REFUSED",
+          ),
+        );
+        return;
+      }
+      if (!stillLive) {
+        answer(
+          failed(
+            "This shell's key names no task this app is running: run the command in your task's own shell.",
+            "NO_CHANNEL",
           ),
         );
         return;

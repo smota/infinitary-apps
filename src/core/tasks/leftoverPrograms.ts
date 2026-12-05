@@ -186,28 +186,29 @@ export async function sweepLeftovers(input: LeftoverSweep): Promise<LeftoversRep
     input.folders.filter((folder) => existsSync(folder)),
     input.holders,
   );
+  const checked = new Map(paused.map(({ pid, started }) => [pid, started]));
+  const endedHolders =
+    reading.status === "checked" || reading.status === "unreadable"
+      ? await Promise.all(
+          (reading.holders ?? [])
+            .filter(({ pid, started }) => checked.get(pid) !== started)
+            .map((holder) =>
+              endHolder(holder, input.graceMs !== undefined ? { graceMs: input.graceMs } : {}),
+            ),
+        )
+      : [];
+  const programs = [...paused, ...endedHolders];
   if (reading.status !== "checked") {
-    const keptInFile = keepLeftovers(input.taskFolder, unfinished, paused);
+    const keptInFile = keepLeftovers(input.taskFolder, unfinished, programs);
     return {
       stops,
-      programs: paused,
+      programs,
       holders: reading.status,
       ...handedTo,
       ...keepsReport,
       ...(keptInFile ? { keptInFile } : {}),
     };
   }
-  const checked = new Map(paused.map(({ pid, started }) => [pid, started]));
-  const programs = [
-    ...paused,
-    ...(await Promise.all(
-      reading.holders
-        .filter(({ pid, started }) => checked.get(pid) !== started)
-        .map((holder) =>
-          endHolder(holder, input.graceMs !== undefined ? { graceMs: input.graceMs } : {}),
-        ),
-    )),
-  ];
   // What it could not finish stays here, for a later look (docs/leftover-programs.md).
   const keptInFile = keepLeftovers(input.taskFolder, unfinished, programs);
   return {
@@ -229,8 +230,18 @@ export function ownedByOtherTask(
   isLive: (owner: string) => boolean,
 ): HolderOptions["ownedElsewhere"] {
   return (row) => {
-    const group = processRoots.readGroups().get(row.group);
-    return group !== undefined && group.owner !== taskId && isLive(group.owner);
+    const liveGroups = processRoots.readGroups();
+    const candidates =
+      row.jobs ?? (row.group ? [{ group: row.group, started: row.groupStarted }] : []);
+    return candidates.some((candidate) => {
+      const group = liveGroups.get(candidate.group);
+      return (
+        group !== undefined &&
+        group.owner !== taskId &&
+        (!candidate.started || group.started === candidate.started) &&
+        isLive(group.owner)
+      );
+    });
   };
 }
 

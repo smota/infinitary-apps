@@ -697,6 +697,17 @@ export async function readWindowsProcesses(
   const versionBefore = jobs.version();
   const result = await windowsFfiWorker.readTableWithJobs(jobs.activeSpecs());
   if (!result || jobs.version() !== versionBefore) return null;
+  const memberJobs = new Map<number, { group: number; started: string }[]>();
+  for (const [leader, pids] of result.lists) {
+    const leaderStarted = jobs.started(leader);
+    if (!leaderStarted) continue;
+    for (const pid of pids) {
+      const list = memberJobs.get(pid);
+      const entry = { group: leader, started: leaderStarted };
+      if (list) list.push(entry);
+      else memberJobs.set(pid, [entry]);
+    }
+  }
   jobs.releaseEnded(result.endedLeaders);
   const groups = groupsFromJobs(new Map(result.lists));
   for (const row of result.rows) {
@@ -704,6 +715,8 @@ export async function readWindowsProcesses(
     row.group = group;
     const started = group ? jobs.started(group) : undefined;
     if (started) row.groupStarted = started;
+    const allJobs = memberJobs.get(row.pid);
+    if (allJobs) row.jobs = allJobs;
   }
   return result.rows;
 }

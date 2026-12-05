@@ -3,17 +3,25 @@ export type ProcessGroupOwner = { owner: string; started: string };
 /** Explicit ownership of processes and declared groups; no command-line guessing (folders: `workingFolders`). */
 export class ProcessRoots {
   private readonly roots = new Map<number, string>();
+  private readonly rootBirths = new Map<number, string>();
   private readonly groups = new Map<number, ProcessGroupOwner>();
   private readonly protectedRoots = new Set<number>();
 
-  add(pid: number, owner: string, protect = false): () => void {
+  add(pid: number, owner: string, protect = false, started?: string): () => void {
     this.roots.set(pid, owner);
+    if (started) this.rootBirths.set(pid, started);
+    else this.rootBirths.delete(pid);
     if (protect) this.protectedRoots.add(pid);
     return () => {
       if (this.roots.get(pid) !== owner) return;
       this.roots.delete(pid);
+      this.rootBirths.delete(pid);
       this.protectedRoots.delete(pid);
     };
+  }
+
+  startedOf(pid: number): string | undefined {
+    return this.rootBirths.get(pid);
   }
 
   protected(): ReadonlySet<number> {

@@ -10,7 +10,6 @@ import {
   programName,
   readWindowsPlaces,
   terminateWindowsRun,
-  windowsJobs,
 } from "./windowsProcesses";
 import { prefixesOf, under } from "./workingFolders";
 
@@ -29,7 +28,8 @@ export type FolderHolder = { pid: number; started: string; name: string };
 /** Why no holder list came back: a system the app cannot read them on, or a failed read. */
 export type HoldersReading =
   | { status: "checked"; holders: FolderHolder[] }
-  | { status: "unsupported" | "unreadable" };
+  | { status: "unreadable"; holders?: FolderHolder[] }
+  | { status: "unsupported" };
 
 /** The grace period between the end request and the kill. */
 export const HOLDER_GRACE_MS = 5000;
@@ -186,6 +186,7 @@ export async function findFolderHolders(
       : undefined;
   if (listed === null) return { status: "unreadable" };
   let winPlaces: Map<number, { folder?: string; image?: string; started?: string }> | undefined;
+  let folderUnreadable = false;
   let named: Map<number, string> | null;
   if (prefixes.length === 0) {
     named = new Map<number, string>();
@@ -193,29 +194,31 @@ export async function findFolderHolders(
     named = await lsofHolders(prefixes, excluded);
   } else if (platform === "win32") {
     const winResult = await windowsHolders(listed ?? [], prefixes, excluded);
-    named = winResult ? winResult.named : null;
-    winPlaces = winResult?.places;
+    if (!winResult) {
+      if (winOwnedGroups.length === 0) return { status: "unreadable" };
+      folderUnreadable = true;
+      named = new Map<number, string>();
+    } else {
+      named = winResult.named;
+      winPlaces = winResult.places;
+    }
   } else {
     named = await procHolders(prefixes, excluded);
   }
   if (!named) return { status: "unreadable" };
   const rows = listed ?? (await readProcesses());
   if (!rows) return { status: "unreadable" };
-  const ownedMemberPids = new Set<number>();
-  if (winOwnedGroups.length > 0) {
-    const jobMembers = windowsJobs.members();
-    for (const g of winOwnedGroups) {
-      if (g.started && windowsJobs.started(g.group) === g.started) {
-        for (const memberPid of jobMembers?.get(g.group) ?? []) ownedMemberPids.add(memberPid);
-      }
+  const isOwnedMember = (row: ProcessReading): boolean => {
+    if (platform !== "win32") return false;
+    if (row.jobs) {
+      return winOwnedGroups.some((g) =>
+        row.jobs?.some((j) => j.group === g.group && j.started === g.started),
+      );
     }
-  }
-  const isOwnedMember = (row: ProcessReading): boolean =>
-    platform === "win32" &&
-    (ownedMemberPids.has(row.pid) ||
-      winOwnedGroups.some((g) => row.group === g.group && row.groupStarted === g.started));
+    return winOwnedGroups.some((g) => row.group === g.group && row.groupStarted === g.started);
+  };
   const extraNames = new Map<number, string>();
-  if (winOwnedGroups.length > 0) {
+  if (winOwnedGroups.length > 0 && !folderUnreadable) {
     const missingNamePids: number[] = [];
     for (const row of rows) {
       if (named.has(row.pid) || row.exited || row.pid <= 1 || !isOwnedMember(row)) continue;
@@ -268,7 +271,7 @@ export async function findFolderHolders(
       continue;
     holders.push({ pid: row.pid, started: row.started, name: cutText(name, 64) });
   }
-  return { status: "checked", holders };
+  return folderUnreadable ? { status: "unreadable", holders } : { status: "checked", holders };
 }
 
 /** The program's birth now, or undefined once it is gone or a zombie. */

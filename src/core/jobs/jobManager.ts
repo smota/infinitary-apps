@@ -320,7 +320,6 @@ export class JobManager {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       const becomeJob = () => {
-        dropPending();
         this.limited.delete(shellId);
         if (becameJob || exited) return;
         becameJob = true;
