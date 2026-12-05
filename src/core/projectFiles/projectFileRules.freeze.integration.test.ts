@@ -270,7 +270,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     const realRunGit = gitProcess.runGitProcess;
     let enableStall = false;
     let expiredAttemptAborted = false;
-    let inSlowRetry = false;
+    const attemptKind = new WeakMap<AbortSignal, "sweep" | "retry">();
     let stalledActive = false;
     let stalledAborted = false;
     let stalledSettledBeforeHealthy = false;
@@ -280,8 +280,11 @@ describe("ProjectFileRules minute-pass stalls", () => {
     vi.spyOn(gitProcess, "runGitProcess").mockImplementation((file, args, options) => {
       const targetIndex = args.indexOf("-C");
       const targetDir = targetIndex >= 0 ? args[targetIndex + 1] : undefined;
-      if (targetDir === stalled.path && expiredAttemptAborted && !inSlowRetry) {
-        stalledSpawnsAfterAbort += 1;
+      if (targetDir === stalled.path && expiredAttemptAborted) {
+        const kind = options.signal ? attemptKind.get(options.signal) : "direct";
+        if (kind !== "retry" && kind !== "direct") {
+          stalledSpawnsAfterAbort += 1;
+        }
       }
       if (enableStall && targetDir === stalled.path && args.includes("ls-tree")) {
         stalledLsTreeAttempts += 1;
@@ -305,7 +308,6 @@ describe("ProjectFileRules minute-pass stalls", () => {
             );
           });
         }
-        inSlowRetry = true;
       }
       return realRunGit(file, args, options);
     });
@@ -316,8 +318,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 1_500,
       head: async (repoDir, fetch, signal) => {
-        if (repoDir === stalled.path && expiredAttemptAborted && !signal?.aborted) {
-          inSlowRetry = true;
+        if (repoDir === stalled.path && signal) {
+          attemptKind.set(signal, expiredAttemptAborted ? "retry" : "sweep");
         }
         if (repoDir === healthy.path) {
           stalledSettledBeforeHealthy = !stalledActive;
@@ -366,6 +368,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
   it("releases queued direct reads when abandoning an uncancelled metadata read past grace", async () => {
     const healthy = await makeRepo(11, false);
     const hung = await makeRepo(12, false);
+    const hungTwo = await makeRepo(14, false);
+    const slowTwo = await makeRepo(15, false);
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-abandon-ws-")));
     const db = freshDatabase();
     cleanups.push(() => db.close());
@@ -378,25 +382,46 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
 
     let releaseHung: (() => void) | undefined;
-    let releaseRetry: (() => void) | undefined;
+    let releaseHungTwoRetry: (() => void) | undefined;
+    let onHungFirstCallStarted: (() => void) | undefined;
+    const hungFirstCallStarted = new Promise<void>((resolve) => {
+      onHungFirstCallStarted = resolve;
+    });
     let hungCalls = 0;
+    let hungTwoCalls = 0;
+    let slowTwoCalls = 0;
     const reader = new ProjectFileRules({
       scheduler,
-      repositories: () => [hung, healthy],
+      repositories: () => [hung, hungTwo, slowTwo, healthy],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 60,
       head: async (repoDir, fetch, signal) => {
         if (repoDir === hung.path) {
           hungCalls += 1;
           if (hungCalls === 1) {
+            onHungFirstCallStarted?.();
             // Simulate an uncancelled OS FS read that outlives both timeout and 500 ms grace.
             await new Promise<void>((resolve) => {
               releaseHung = resolve;
             });
-          } else if (hungCalls === 2) {
-            // Hold the isolated slow retry itself until aborted or released.
+          }
+        } else if (repoDir === hungTwo.path) {
+          hungTwoCalls += 1;
+          if (hungTwoCalls === 1) {
             await new Promise<void>((resolve) => {
-              releaseRetry = resolve;
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          } else if (hungTwoCalls === 2) {
+            // Hold `hungTwo`'s isolated slow retry until aborted or released.
+            await new Promise<void>((resolve) => {
+              releaseHungTwoRetry = resolve;
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          }
+        } else if (repoDir === slowTwo.path) {
+          slowTwoCalls += 1;
+          if (slowTwoCalls === 1) {
+            await new Promise<void>((resolve) => {
               signal?.addEventListener("abort", () => resolve(), { once: true });
             });
           }
@@ -410,15 +435,30 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
     cleanups.push(() => {
       releaseHung?.();
-      releaseRetry?.();
+      releaseHungTwoRetry?.();
       reader.stop();
     });
 
     reader.tick();
+    await hungFirstCallStarted;
+    // Queue a direct read on `hung` while its first timed-out FS read is still active.
+    const directHung = reader.read(hung.id, { fetch: false });
+    await directHung;
+    // `directHung` must have been released past grace while the uncancelled call 1 was still stuck.
+    expect(hungCalls).toBe(2);
+    expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
+    releaseHung?.();
+
+    // `slowTwo` completes its own slow retry and `healthy` finishes while `hungTwo`'s retry is stuck.
+    await expect
+      .poll(() => scheduler.fileRules(slowTwo.id).length, { timeout: 10_000, interval: 25 })
+      .toBe(1);
     await expect
       .poll(() => scheduler.fileRules(healthy.id).length, { timeout: 10_000, interval: 25 })
       .toBe(1);
-    // Push a new commit to `healthy` and tick while `hung`'s slow retry is still held.
+    expect(scheduler.fileRules(hungTwo.id)).toHaveLength(0);
+
+    // Push a new commit to `healthy` and tick while `hungTwo`'s slow retry is still held.
     const updatedHealthySha = await commitRule(healthy.path, 11, 60, "Fresh healthy prompt.");
     await git(healthy.path, ["push", "-q", "origin", "main"]);
     healthy.sha = updatedHealthySha;
@@ -429,11 +469,10 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(updatedHealthySha);
-    // A direct read on `hung` supersedes its stalled slow retry and completes.
-    await reader.read(hung.id, { fetch: false });
-    expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
-    releaseHung?.();
-    releaseRetry?.();
+    // A direct read on `hungTwo` supersedes its stalled slow retry and completes.
+    await reader.read(hungTwo.id, { fetch: false });
+    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(hungTwo.sha);
+    releaseHungTwoRetry?.();
   });
 
   it("isolates expired one-time rules and aborts history reads without partial rule or settings writes", async () => {
@@ -455,15 +494,30 @@ describe("ProjectFileRules minute-pass stalls", () => {
     >();
     const pendingSettings = new Map<string, unknown>();
 
-    // Initial commit with an active rule `check` and settings.
-    const initialSha = repo.sha;
+    // Write initial `.infinitary/settings.json` and commit so `settingsPending` and `settings.apply` are real.
+    writeFileSync(
+      join(repo.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Initial scope." }),
+    );
+    const initialSha = await commitRule(repo.path, 13, 60, "Inspect repo 13.");
+    await git(repo.path, ["push", "-q", "origin", "main"]);
+    repo.sha = initialSha;
+
     let reader: ProjectFileRules;
     const realRunGit = gitProcess.runGitProcess;
     let advanceOnRevList = false;
+    let abortOnSettingsRevList: AbortController | undefined;
     vi.spyOn(gitProcess, "runGitProcess").mockImplementation((file, args, options) => {
       if (advanceOnRevList && args.includes("rev-list")) {
         // Advance clock past `once` rule deadline while history is awaited.
         nowMs = Date.parse("2026-12-05T10:10:00Z");
+      }
+      if (
+        abortOnSettingsRevList &&
+        args.includes("rev-list") &&
+        args.includes(".infinitary/settings.json")
+      ) {
+        abortOnSettingsRevList.abort();
       }
       return realRunGit(file, args, options);
     });
@@ -482,6 +536,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
         applied: (repoId) => appliedSettings.get(repoId) as never,
         apply: (repoId, commit, settings) => {
           appliedSettings.set(repoId, { commit, settings: settings as never });
+          pendingSettings.delete(repoId);
         },
         wait: (repoId, pending) => {
           if (pending) pendingSettings.set(repoId, pending);
@@ -492,30 +547,109 @@ describe("ProjectFileRules minute-pass stalls", () => {
     cleanups.push(() => reader.stop());
 
     await reader.read(repo.id, { fetch: false });
+    await reader.applySettings(repo.id, initialSha);
+    expect(appliedSettings.get(repo.id)?.commit).toBe(initialSha);
     const checkRule = scheduler.fileRules(repo.id)[0];
     if (!checkRule) throw new Error("Expected initial rule");
     scheduler.update(checkRule.id, {}, { enable: true });
 
-    // Commit both a `once` rule (initially valid at 10:00) and an update to `check`.
+    // Commit a `once` rule (valid at 10:00), an update to `check`, and a `settings.json` change.
     writeFileSync(
       join(repo.path, ".infinitary", "rules", "one-shot.json"),
       JSON.stringify({ name: "One shot", when: { kind: "once", at: "2026-12-05T10:05:00Z" } }),
     );
     writeFileSync(join(repo.path, ".infinitary", "rules", "one-shot.md"), "Run once.");
+    writeFileSync(
+      join(repo.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Updated scope." }),
+    );
     const nextSha = await commitRule(repo.path, 13, 60, "Changed active prompt.");
     await git(repo.path, ["push", "-q", "origin", "main"]);
     repo.sha = nextSha;
 
-    // During `rev-list` (on `check` history), `nowMs` advances past 10:05 so `one-shot` expires.
+    // First verify cancelling during `rev-list` on `settings.json` leaves neither rule nor settings writes.
+    const abortController = new AbortController();
+    abortOnSettingsRevList = abortController;
+    await reader.read(repo.id, { fetch: false, signal: abortController.signal });
+    abortOnSettingsRevList = undefined;
+    expect(scheduler.fileRules(repo.id)).toHaveLength(1);
+    expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
+    expect(reader.pending(checkRule)).toBeUndefined();
+    expect(pendingSettings.size).toBe(0);
+
+    // Next, during `rev-list`, `nowMs` advances past 10:05 so `one-shot` expires without
+    // aborting `check`'s pending Apply or `settings.json`'s pending Apply.
     advanceOnRevList = true;
     await reader.read(repo.id, { fetch: false });
-    // `one-shot` must be isolated as a `passed` fault without breaking `check`'s pending Apply.
     expect(reader.faults()[0]?.faults).toEqual([
       { kind: "passed", path: ".infinitary/rules/one-shot.json" },
     ]);
     expect(scheduler.fileRules(repo.id)).toHaveLength(1);
     expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
     expect(reader.pending(checkRule)).toMatchObject({ commit: nextSha });
-    expect(pendingSettings.size).toBe(0);
+    expect(pendingSettings.get(repo.id)).toMatchObject({
+      commit: nextSha,
+      settings: { scope: "Updated scope." },
+    });
+  });
+
+  it("advances past the first repository after stop() interrupts an active pacing delay", async () => {
+    const first = await makeRepo(16, false);
+    const second = await makeRepo(17, false);
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-restart-ws-")));
+    const db = freshDatabase();
+    cleanups.push(() => db.close());
+
+    const scheduler = new Scheduler({
+      store: new ScheduleStore(db),
+      notify: () => null,
+      broadcastEvent: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+    });
+
+    let firstSteadyHeadSeen: (() => void) | undefined;
+    const steadyHeadWait = new Promise<void>((resolve) => {
+      firstSteadyHeadSeen = resolve;
+    });
+    let firstHeads = 0;
+    const reader = new ProjectFileRules({
+      scheduler,
+      repositories: () => [first, second],
+      projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
+      head: async (repoDir, fetch, signal) => {
+        const sha = (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
+        if (repoDir === first.path) {
+          firstHeads += 1;
+          if (firstHeads === 2) firstSteadyHeadSeen?.();
+        }
+        return sha;
+      },
+      captainMerges: () => [],
+      notify: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+      zone: () => "UTC",
+    });
+    cleanups.push(() => reader.stop());
+
+    // Warm both repositories first so the next tick hits the fast steady-state path (< 5 ms)
+    // and enters the 50 ms pacing timer before `second`.
+    await reader.read(first.id, { fetch: false });
+    await reader.read(second.id, { fetch: false });
+    const nextSecondSha = await commitRule(second.path, 17, 60, "Updated second prompt.");
+    await git(second.path, ["push", "-q", "origin", "main"]);
+    second.sha = nextSecondSha;
+
+    reader.tick();
+    await steadyHeadWait;
+    // Wait 10 ms so `drainStagger` is inside `second`'s 50 ms `paceBackgroundGit` timer, then stop().
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    reader.stop();
+    reader.tick();
+    await expect
+      .poll(() => scheduler.fileRules(second.id)[0]?.source?.commit, {
+        timeout: 10_000,
+        interval: 25,
+      })
+      .toBe(nextSecondSha);
   });
 });
