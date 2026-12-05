@@ -223,7 +223,8 @@ await new Promise((res) => ownerServer.listen(0, "127.0.0.1", res));
 const ownerAddr = ownerServer.address();
 const ownerPort = typeof ownerAddr === "object" && ownerAddr ? ownerAddr.port : 0;
 const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "," + JSON.stringify(String(ownerPort)) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.once('spawn',()=>console.log('spawn:'+c.pid));c.once('error',(e)=>console.log('error:'+e.message));let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-const exited = once(preChild, "exit").catch(() => undefined);
+let preChildError;
+const exited = once(preChild, "exit").catch((err) => { preChildError = err; return [null]; });
 let preGrand = 0;
 let preGrandStarted = "";
 let preGrandLaunchError = "";
@@ -235,6 +236,7 @@ try {
       if (!settled) { settled = true; rej(new Error("standInApp preGrand readiness timed out")); }
     }, 10000);
     preChild.once("error", (err) => {
+      preChildError = err;
       if (!settled) { settled = true; clearTimeout(timer); rej(err); }
     });
     preChild.stdout.on("data", (d) => {
@@ -280,8 +282,12 @@ try {
     }
   } finally {
     try { preChild.kill(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
     for (const socket of ownerSockets) socket.destroy();
     ownerServer.close();
+  }
+  if (preChild.exitCode === null && preChild.signalCode === null && !preChildError) {
+    throw new Error("standInApp preChild failed to retire");
   }
   if (stopRefused) throw new Error("standInApp failed to terminate preGrand");
   if (preGrand > 0 && !preGrandStarted) {
@@ -762,15 +768,7 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
           gateHolders?.status === "checked"
             ? gateHolders.holders.filter((h) => /bash/i.test(h.name))
             : [];
-        const innerBashHolders = bashHolders.filter((bh) => bh.pid !== pid);
-        const gateReaders =
-          innerBashHolders.length > 0
-            ? innerBashHolders
-            : bashHolders.filter(
-                (bh) =>
-                  bh.pid === pid &&
-                  !(tableAtRelease ?? []).some((r) => !r.exited && r.parent === pid),
-              );
+        const gateReaders = bashHolders.filter((bh) => bh.pid !== pid);
         const verifiedMembers = membersAtRelease.filter((memberPid) => {
           const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
           return Boolean(
@@ -1340,6 +1338,66 @@ c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });
       }
     }
     expect(drained).toBe(true);
+
+    // Also verify early setup failure BEFORE the detached child connects cleans up by spawn receipt.
+    const preSockets = new Set<Socket>();
+    let preConnectedPid = 0;
+    const preOwner = await listen((socket) => {
+      preSockets.add(socket);
+      socket.on("data", (chunk) => {
+        const parsed = Number(chunk.toString("utf8").trim());
+        if (Number.isSafeInteger(parsed) && parsed > 0) preConnectedPid = parsed;
+      });
+      socket.on("close", () => preSockets.delete(socket));
+    });
+    const delayedScript = join(dir, "detached-delayed.js");
+    writeFileSync(
+      delayedScript,
+      `setTimeout(() => {
+  const os = require("node:net").connect(${preOwner.port}, "127.0.0.1", () => { os.write(String(process.pid) + "\\n"); });
+  os.on("end", () => process.exit(0));
+  os.on("close", () => process.exit(0));
+  os.on("error", () => process.exit(0));
+}, 250);
+setInterval(() => {}, 1000);
+`,
+    );
+    const preLauncher = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const c = require("node:child_process").spawn(process.execPath, [${JSON.stringify(delayedScript)}], { detached: true, stdio: "ignore", windowsHide: true });
+c.once("spawn", () => { console.log("spawn:" + c.pid); process.exit(1); });
+c.once("error", (e) => { console.log("error:" + e.message); process.exit(1); });`,
+      ],
+      { cwd: dir, stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
+    );
+    children.push(preLauncher);
+    let preSpawnedPid = 0;
+    let preLaunchError = "";
+    preLauncher.stdout?.on("data", (chunk) => {
+      for (const raw of chunk.toString("utf8").split(/\r?\n/)) {
+        const line = raw.trim();
+        if (line.startsWith("spawn:")) preSpawnedPid = Number(line.slice(6));
+        else if (line.startsWith("error:")) preLaunchError = line.slice(6);
+      }
+    });
+    let preDrained = false;
+    try {
+      const [preCode] = await once(preLauncher, "exit");
+      expect(preCode).toBe(1);
+      await expect.poll(() => preSpawnedPid, { timeout: 10_000 }).toBeGreaterThan(0);
+      expect(preConnectedPid).toBe(0);
+    } finally {
+      preDrained = await closeOwnerSockets(preOwner, preSockets);
+      const targetPid = preConnectedPid || preSpawnedPid;
+      if (targetPid > 0) {
+        await expect.poll(() => alive(targetPid), { timeout: 10_000 }).toBe(false);
+      } else {
+        expect(preLaunchError).toBeTruthy();
+      }
+    }
+    expect(preDrained).toBe(true);
   });
 
   it("finds and ends a program working in a closed task's folder", async () => {
