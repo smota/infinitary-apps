@@ -274,11 +274,6 @@ export class JobManager {
       let exited = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
 
-      const settleOutcome = (outcome: BashOutcome) => {
-        if (leading) void leading.then(() => resolve(outcome));
-        else resolve(outcome);
-      };
-
       const becomeJob = () => {
         this.limited.delete(shellId);
         if (becameJob || exited) return;
@@ -286,7 +281,7 @@ export class JobManager {
         this.jobs.set(id, job);
         this.options.onChange?.();
         this.rows?.keep({ id, ownerId: input.ownerId, command: input.command, startedAt });
-        settleOutcome({ kind: "job", jobId: id, tail: renderOutput(job.output) });
+        resolve({ kind: "job", jobId: id, tail: renderOutput(job.output) });
       };
 
       child.on("error", (error) => {
@@ -305,18 +300,23 @@ export class JobManager {
         if (becameJob && job.stoppedBy === "quit" && signal === null)
           this.rows?.forget(id, input.ownerId);
         if (!becameJob) {
-          settleOutcome({ kind: "done", exitCode: code, output: renderOutput(job.output) });
+          const outcome = { kind: "done", exitCode: code, output: renderOutput(job.output) } as const;
+          if (leading) void leading.then(() => resolve(outcome));
+          else resolve(outcome);
           return;
         }
         if (job.stoppedBy) return;
-        this.options.onExit({
-          jobId: id,
-          ownerId: input.ownerId,
-          command: input.command,
-          exitCode: code,
-          durationMs: this.now() - startedAt,
-          tail: renderOutput(job.output),
-        });
+        const notifyExit = () =>
+          this.options.onExit({
+            jobId: id,
+            ownerId: input.ownerId,
+            command: input.command,
+            exitCode: code,
+            durationMs: this.now() - startedAt,
+            tail: renderOutput(job.output),
+          });
+        if (leading) void leading.then(notifyExit);
+        else notifyExit();
       });
 
       if (input.background) {

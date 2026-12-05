@@ -17,24 +17,6 @@ import { type DescendantTarget, windowsFfiWorker } from "./windowsFfiWorker";
  * Every layout here is the 64-bit one: the app runs on Intel and AMD PCs only.
  */
 
-/** A FILETIME counts 100 ns ticks from 1601; the epoch is this many ms later. */
-const FILETIME_EPOCH_MS = 11_644_473_600_000n;
-const TICKS_PER_MS = 10_000n;
-
-/** `SystemProcessInformation`, and the answer for a buffer too small for it. */
-const SYSTEM_PROCESS_INFORMATION = 5;
-const STATUS_INFO_LENGTH_MISMATCH = -1073741820;
-/** `SYSTEM_PROCESS_INFORMATION`'s fields on 64-bit Windows. */
-const SPI = {
-  next: 0x00,
-  createTime: 0x20,
-  userTime: 0x28,
-  kernelTime: 0x30,
-  pid: 0x50,
-  parent: 0x58,
-  workingSet: 0x90,
-} as const;
-
 /** `AF_INET`, `TCP_TABLE_OWNER_PID_CONNECTIONS` and `MIB_TCP_STATE_ESTAB`. */
 const AF_INET = 2;
 const TCP_TABLE_OWNER_PID_CONNECTIONS = 4;
@@ -56,51 +38,6 @@ const JOB_PROCESS_IDS = 3;
 /** A Windows birth stamp: its 100 ns ticks since 1601, which the system never repeats for a number. */
 export function windowsBirth(createTime: bigint): string {
   return `win:${createTime}`;
-}
-
-/**
- * The programs in a `SystemProcessInformation` answer, one row each. A
- * program's parent is the number it was started by, which Windows never
- * changes: once that parent ends, the number can name a later program, so a
- * parent born after its child, or no longer listed, is no parent (0), and
- * walking up from a program stops there, as it stops at the first process
- * on a Mac. The system idle process (0) is no program.
- */
-export function processesFromSystemInformation(buffer: Buffer): ProcessReading[] | null {
-  const rows: (ProcessReading & { created: bigint })[] = [];
-  for (let offset = 0; offset + SPI.workingSet + 8 <= buffer.length; ) {
-    const pid = Number(buffer.readBigUInt64LE(offset + SPI.pid));
-    const created = buffer.readBigInt64LE(offset + SPI.createTime);
-    if (pid > 0) {
-      const cpu =
-        buffer.readBigInt64LE(offset + SPI.userTime) +
-        buffer.readBigInt64LE(offset + SPI.kernelTime);
-      const row = {
-        pid,
-        parent: Number(buffer.readBigUInt64LE(offset + SPI.parent)),
-        group: 0,
-        started: windowsBirth(created),
-        cpuMs: Number(cpu) / Number(TICKS_PER_MS),
-        residentBytes: Number(buffer.readBigUInt64LE(offset + SPI.workingSet)),
-        created,
-        ...(created > 0n ? { bornMs: Number(created / TICKS_PER_MS - FILETIME_EPOCH_MS) } : {}),
-      };
-      if (!Number.isSafeInteger(row.pid) || !Number.isSafeInteger(row.residentBytes)) return null;
-      rows.push(row);
-    }
-    const next = buffer.readUInt32LE(offset + SPI.next);
-    if (next === 0) break;
-    offset += next;
-  }
-  const byPid = new Map(rows.map((row) => [row.pid, row]));
-  return rows.length
-    ? rows.map(({ created, ...row }) => {
-        const parent = byPid.get(row.parent);
-        return !parent || parent.pid === row.pid || parent.created > created
-          ? { ...row, parent: 0 }
-          : row;
-      })
-    : null;
 }
 
 /** A loopback connection's two ends, by port: the caller's and the app's own. */
@@ -173,7 +110,6 @@ export function jobName(pid: number, started: string): string {
 
 type Handle = unknown;
 type Native = {
-  querySystem: (kind: number, buffer: Buffer, size: number, needed: number[]) => number;
   tcpTable: (
     buffer: Buffer | null,
     size: number[],
@@ -209,9 +145,6 @@ function system(): Native {
   const kernel32 = koffi.load("kernel32.dll");
   const iphlpapi = koffi.load("iphlpapi.dll");
   native = {
-    querySystem: ntdll.func(
-      "int32_t __stdcall NtQuerySystemInformation(int32_t kind, _Out_ void *buffer, uint32_t size, _Out_ uint32_t *needed)",
-    ),
     tcpTable: iphlpapi.func(
       "uint32_t __stdcall GetExtendedTcpTable(_Out_ void *table, _Inout_ uint32_t *size, int32_t order, uint32_t family, int32_t kind, uint32_t reserved)",
     ),
@@ -243,34 +176,9 @@ function system(): Native {
   return native;
 }
 
-let syncTableBuffer: Buffer | undefined;
-
 /** The whole process table in one answer, or null when the system would not give it. */
-export function readWindowsTable(): ProcessReading[] | null {
-  try {
-    const { querySystem } = system();
-    if (!syncTableBuffer) syncTableBuffer = Buffer.alloc(512 * 1024);
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const needed = [0];
-      const status = querySystem(
-        SYSTEM_PROCESS_INFORMATION,
-        syncTableBuffer,
-        syncTableBuffer.length,
-        needed,
-      );
-      if (status === 0)
-        return processesFromSystemInformation(
-          syncTableBuffer.subarray(0, needed[0] || syncTableBuffer.length),
-        );
-      if (status !== STATUS_INFO_LENGTH_MISMATCH) return null;
-      // The table can grow between the two calls; ask with room to spare.
-      const size = Math.max(syncTableBuffer.length * 2, (needed[0] ?? 0) + 64 * 1024);
-      syncTableBuffer = Buffer.alloc(size);
-    }
-    return null;
-  } catch {
-    return null;
-  }
+export function readWindowsTable(): Promise<ProcessReading[] | null> {
+  return windowsFfiWorker.readTable();
 }
 
 /** The programs holding the client end of a loopback connection, or null when unreadable. */
@@ -403,7 +311,7 @@ export function terminateWindowsRun(pid: number, birth: string): "sent" | "gone"
       0,
       pid,
     );
-    if (!process) return "gone";
+    if (!process) return "refused";
     try {
       const born = birthOf(process);
       if (born === undefined) return "refused";
@@ -474,13 +382,17 @@ function jobMembers(job: Handle): number[] | null {
  */
 export class WindowsJobs {
   private readonly jobs = new Map<number, { handle: Handle; started: string }>();
+  private readonly pending = new Map<
+    number,
+    { started: string; promise: Promise<string | undefined> }
+  >();
 
   /**
    * Make the program lead a job of its own, when it still has the birth the
    * app read (`started`; absent, whatever birth it has): every program it
    * starts from now on is in its group. The answer is the leader's birth,
-   * or undefined when the app cannot reach it, it has ended, or a job the app
-   * keeps under its number still holds a program.
+   * or undefined when the app cannot reach it, it has ended, adoption failed,
+   * or a job the app keeps under its number still holds a program.
    */
   async lead(
     pid: number,
@@ -489,8 +401,14 @@ export class WindowsJobs {
   ): Promise<string | undefined> {
     const held = this.jobs.get(pid);
     if (held && held.started === started) return started;
+    const inflight = this.pending.get(pid);
+    if (inflight) {
+      return started === undefined || inflight.started === started ? inflight.promise : undefined;
+    }
     let name: string | undefined;
     let birth: string | undefined;
+    let createdJob: Handle | undefined;
+    let previousHandle: Handle | undefined;
     try {
       const { createJob, assign, closeHandle } = system();
       birth = withProcess(
@@ -514,10 +432,8 @@ export class WindowsJobs {
             closeHandle(job);
             return undefined;
           }
-          if (held) closeHandle(held.handle);
-          // Kept in the order made, which `groupsFromJobs` reads for nesting.
-          this.jobs.delete(pid);
-          this.jobs.set(pid, { handle: job, started: born });
+          createdJob = job;
+          previousHandle = held?.handle;
           return born;
         },
       );
@@ -525,13 +441,35 @@ export class WindowsJobs {
       return undefined;
     }
     if (!birth) return undefined;
-    if (name) {
-      const targets = rows ? descendantsFromRows(pid, birth, rows) : undefined;
-      if (!targets || targets.length > 0) {
-        await windowsFfiWorker.joinStarted(name, pid, birth, targets);
-      }
+    if (!createdJob || !name) return birth;
+    const job = createdJob;
+    const jobTitle = name;
+    const leaderBirth = birth;
+    const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
+    if (targets && targets.length === 0) {
+      if (previousHandle) system().closeHandle(previousHandle);
+      this.jobs.delete(pid);
+      this.jobs.set(pid, { handle: job, started: leaderBirth });
+      return leaderBirth;
     }
-    return birth;
+    const adoption = (async () => {
+      try {
+        const ok = await windowsFfiWorker.joinStarted(jobTitle, pid, leaderBirth, targets);
+        if (!ok) {
+          system().closeHandle(job);
+          return undefined;
+        }
+        if (previousHandle) system().closeHandle(previousHandle);
+        // Kept in the order made, which `groupsFromJobs` reads for nesting.
+        this.jobs.delete(pid);
+        this.jobs.set(pid, { handle: job, started: leaderBirth });
+        return leaderBirth;
+      } finally {
+        if (this.pending.get(pid)?.promise === adoption) this.pending.delete(pid);
+      }
+    })();
+    this.pending.set(pid, { started: leaderBirth, promise: adoption });
+    return adoption;
   }
 
   /** Find a job the app made before it restarted, while a program is still in it. */
@@ -592,8 +530,7 @@ export async function readWindowsProcesses(
   jobs: WindowsJobs = windowsJobs,
 ): Promise<ProcessReading[] | null> {
   // Run table read on the worker first so any queued `joinStarted` finishes before `jobs.members()`.
-  const raw = await windowsFfiWorker.readRawTable();
-  const rows = raw ? processesFromSystemInformation(raw) : null;
+  const rows = await windowsFfiWorker.readTable();
   const lists = jobs.members();
   if (!rows || !lists) return null;
   const groups = groupsFromJobs(lists);

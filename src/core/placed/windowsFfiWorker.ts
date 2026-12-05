@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { RESOURCE_READ_TIMEOUT_MS } from "@shared/resources";
 import koffi from "koffi";
+import type { ProcessReading } from "./processResources";
 import type { WindowsPlaces } from "./windowsProcesses";
 
 const WORKER_CONSTANTS = {
@@ -11,8 +12,11 @@ const WORKER_CONSTANTS = {
   STATUS_INFO_LENGTH_MISMATCH: -1073741820,
   SPI_NEXT: 0x00,
   SPI_CREATE_TIME: 0x20,
+  SPI_USER_TIME: 0x28,
+  SPI_KERNEL_TIME: 0x30,
   SPI_PID: 0x50,
   SPI_PARENT: 0x58,
+  SPI_WORKING_SET: 0x90,
   PROCESS_TERMINATE: 0x0001,
   PROCESS_VM_READ: 0x0010,
   PROCESS_SET_QUOTA: 0x0100,
@@ -30,6 +34,8 @@ const WORKER_CONSTANTS = {
 const WINDOWS_FFI_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const C = workerData.constants;
+const FILETIME_EPOCH_MS = BigInt(C.FILETIME_EPOCH_MS);
+const TICKS_PER_MS = BigInt(C.TICKS_PER_MS);
 
 let native;
 function system() {
@@ -68,6 +74,7 @@ function system() {
 // Reused across calls so NtQuerySystemInformation avoids STATUS_INFO_LENGTH_MISMATCH after initial sizing.
 let tableBuffer = Buffer.alloc(C.INITIAL_TABLE_BYTES);
 let tableAllocations = 1;
+let tableCalls = 0;
 const pathBuffer = Buffer.alloc(C.PATH_CHARACTERS * 2);
 const basicBuffer = Buffer.alloc(C.BASIC_INFORMATION_BYTES);
 const ptrBuffer = Buffer.alloc(8);
@@ -82,14 +89,51 @@ function windowsFolder(path) {
   return /^[A-Za-z]:\\\\$/.test(plain) ? plain : plain.replace(/[\\\\/]+$/, "");
 }
 
-function querySystemBytes() {
+function parseTable(buffer) {
+  const rows = [];
+  for (let offset = 0; offset + C.SPI_WORKING_SET + 8 <= buffer.length; ) {
+    const pid = Number(buffer.readBigUInt64LE(offset + C.SPI_PID));
+    const created = buffer.readBigInt64LE(offset + C.SPI_CREATE_TIME);
+    if (pid > 0) {
+      const cpu =
+        buffer.readBigInt64LE(offset + C.SPI_USER_TIME) +
+        buffer.readBigInt64LE(offset + C.SPI_KERNEL_TIME);
+      const row = {
+        pid,
+        parent: Number(buffer.readBigUInt64LE(offset + C.SPI_PARENT)),
+        group: 0,
+        started: "win:" + created.toString(),
+        cpuMs: Number(cpu) / Number(TICKS_PER_MS),
+        residentBytes: Number(buffer.readBigUInt64LE(offset + C.SPI_WORKING_SET)),
+        created,
+        ...(created > 0n ? { bornMs: Number(created / TICKS_PER_MS - FILETIME_EPOCH_MS) } : {}),
+      };
+      if (!Number.isSafeInteger(row.pid) || !Number.isSafeInteger(row.residentBytes)) return null;
+      rows.push(row);
+    }
+    const next = buffer.readUInt32LE(offset + C.SPI_NEXT);
+    if (next === 0) break;
+    offset += next;
+  }
+  if (!rows.length) return null;
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  return rows.map(({ created, ...row }) => {
+    const parent = byPid.get(row.parent);
+    return !parent || parent.pid === row.pid || parent.created > created
+      ? { ...row, parent: 0 }
+      : row;
+  });
+}
+
+function readTable() {
   try {
     const { querySystem } = system();
     for (let attempt = 0; attempt < 8; attempt++) {
       const needed = [0];
       const status = querySystem(C.SYSTEM_PROCESS_INFORMATION, tableBuffer, tableBuffer.length, needed);
       if (status === 0) {
-        return tableBuffer.subarray(0, needed[0] || tableBuffer.length);
+        tableCalls += 1;
+        return parseTable(tableBuffer.subarray(0, needed[0] || tableBuffer.length));
       }
       if (status !== C.STATUS_INFO_LENGTH_MISMATCH) return null;
       const nextSize = Math.max(tableBuffer.length * 2, (needed[0] ?? 0) + C.TABLE_GROW_PAD_BYTES);
@@ -178,34 +222,12 @@ function readPlaces(pids, withImage) {
   return entries;
 }
 
-function collectDescendantsFromRaw(buffer, leader, leaderStarted) {
-  const rows = [];
-  for (let offset = 0; offset + C.SPI_PARENT + 8 <= buffer.length; ) {
-    const pid = Number(buffer.readBigUInt64LE(offset + C.SPI_PID));
-    const created = buffer.readBigInt64LE(offset + C.SPI_CREATE_TIME);
-    if (pid > 0) {
-      rows.push({
-        pid,
-        parent: Number(buffer.readBigUInt64LE(offset + C.SPI_PARENT)),
-        created,
-        started: "win:" + created.toString(),
-      });
-    }
-    const next = buffer.readUInt32LE(offset + C.SPI_NEXT);
-    if (next === 0) break;
-    offset += next;
-  }
-  const leaderBirth = BigInt(leaderStarted.replace(/^win:/, ""));
+function collectDescendants(rows, leader, leaderStarted) {
   const leaderRow = rows.find((row) => row.pid === leader);
-  if (leaderRow && leaderRow.started !== leaderStarted) return [];
-  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  if (!leaderRow || leaderRow.started !== leaderStarted) return [];
   const children = new Map();
   for (const row of rows) {
-    const parentRow = byPid.get(row.parent);
-    const validParent = parentRow
-      ? parentRow.pid !== row.pid && parentRow.created <= row.created
-      : row.parent === leader && row.created >= leaderBirth;
-    if (!validParent) continue;
+    if (row.parent <= 0) continue;
     const list = children.get(row.parent);
     if (list) list.push(row);
     else children.set(row.parent, [row]);
@@ -213,11 +235,11 @@ function collectDescendantsFromRaw(buffer, leader, leaderStarted) {
   const pending = [...(children.get(leader) ?? [])];
   const seen = new Set([leader]);
   const descendants = [];
-  for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
-    if (seen.has(item.pid)) continue;
-    seen.add(item.pid);
-    descendants.push({ pid: item.pid, started: item.started });
-    const next = children.get(item.pid);
+  for (let row = pending.pop(); row !== undefined; row = pending.pop()) {
+    if (seen.has(row.pid)) continue;
+    seen.add(row.pid);
+    if (row.started) descendants.push({ pid: row.pid, started: row.started });
+    const next = children.get(row.pid);
     if (next) pending.push(...next);
   }
   return descendants;
@@ -231,9 +253,9 @@ function joinStarted(jobName, leader, leaderStarted, snapshot) {
     try {
       let targets = snapshot;
       if (!targets) {
-        const raw = querySystemBytes();
-        if (!raw) return false;
-        targets = collectDescendantsFromRaw(raw, leader, leaderStarted);
+        const rows = readTable();
+        if (!rows) return false;
+        targets = collectDescendants(rows, leader, leaderStarted);
       }
       for (const target of targets) {
         withProcess(
@@ -257,17 +279,12 @@ function joinStarted(jobName, leader, leaderStarted, snapshot) {
 parentPort.on("message", (msg) => {
   try {
     if (msg.type === "table") {
-      const raw = querySystemBytes();
-      if (!raw) {
-        parentPort.postMessage({ id: msg.id, value: null });
-        return;
-      }
-      const copy = new Uint8Array(raw.length);
-      copy.set(raw);
-      parentPort.postMessage(
-        { id: msg.id, value: copy, stats: { allocations: tableAllocations, bufferBytes: tableBuffer.length } },
-        [copy.buffer],
-      );
+      const rows = readTable();
+      parentPort.postMessage({
+        id: msg.id,
+        value: rows,
+        stats: { calls: tableCalls, allocations: tableAllocations, bufferBytes: tableBuffer.length },
+      });
     } else if (msg.type === "places") {
       parentPort.postMessage({ id: msg.id, value: readPlaces(msg.pids, msg.image) });
     } else if (msg.type === "joinStarted") {
@@ -297,6 +314,7 @@ type WorkerRequest = WorkerRequestBody & { id: number };
 
 type PendingItem = {
   request: WorkerRequest;
+  timer: ReturnType<typeof setTimeout>;
   resolve: (value: unknown) => void;
 };
 
@@ -317,17 +335,17 @@ function resolveKoffiPath(): string | undefined {
   }
 }
 
-export type WorkerTableStats = { allocations: number; bufferBytes: number };
+export type WorkerTableStats = { calls: number; allocations: number; bufferBytes: number };
 
 /**
  * Single persistent, lazy-started worker thread for Windows FFI queries.
- * Requests run FIFO with bounded waits and unref'd idle lifetime.
+ * Requests run FIFO with enqueue-bound waits, bounded replacement, and unref'd idle lifetime.
  */
 export class WindowsFfiWorkerClient {
   private worker: Worker | undefined;
+  private replacing: Promise<void> | undefined;
   private nextId = 1;
   private active: PendingItem | undefined;
-  private activeTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly queue: PendingItem[] = [];
   private lastTableStats: WorkerTableStats | undefined;
 
@@ -335,13 +353,6 @@ export class WindowsFfiWorkerClient {
 
   tableStats(): WorkerTableStats | undefined {
     return this.lastTableStats;
-  }
-
-  private clearActiveTimer(): void {
-    if (this.activeTimer) {
-      clearTimeout(this.activeTimer);
-      this.activeTimer = undefined;
-    }
   }
 
   private ensureWorker(): Worker | undefined {
@@ -356,21 +367,26 @@ export class WindowsFfiWorkerClient {
       worker.on("message", (reply: { id: number; value: unknown; stats?: WorkerTableStats }) => {
         if (this.worker !== worker) return;
         if (!this.active || this.active.request.id !== reply.id) return;
-        this.clearActiveTimer();
-        if (reply.stats) this.lastTableStats = reply.stats;
         const done = this.active;
         this.active = undefined;
+        clearTimeout(done.timer);
+        if (reply.stats) this.lastTableStats = reply.stats;
         done.resolve(reply.value);
         this.pump();
       });
       const failWorker = () => {
         if (this.worker !== worker) return;
         this.worker = undefined;
-        this.clearActiveTimer();
         const current = this.active;
         this.active = undefined;
-        current?.resolve(null);
-        for (const item of this.queue.splice(0)) item.resolve(null);
+        if (current) {
+          clearTimeout(current.timer);
+          current.resolve(null);
+        }
+        for (const item of this.queue.splice(0)) {
+          clearTimeout(item.timer);
+          item.resolve(null);
+        }
       };
       worker.on("error", failWorker);
       worker.on("exit", failWorker);
@@ -383,14 +399,17 @@ export class WindowsFfiWorkerClient {
   }
 
   private pump(): void {
-    if (this.active) return;
+    if (this.active || this.replacing) return;
     if (this.queue.length === 0) {
       this.worker?.unref();
       return;
     }
     const worker = this.ensureWorker();
     if (!worker) {
-      for (const item of this.queue.splice(0)) item.resolve(null);
+      for (const item of this.queue.splice(0)) {
+        clearTimeout(item.timer);
+        item.resolve(null);
+      }
       return;
     }
     const next = this.queue.shift();
@@ -400,31 +419,53 @@ export class WindowsFfiWorkerClient {
     }
     this.active = next;
     worker.ref();
-    this.clearActiveTimer();
-    this.activeTimer = setTimeout(() => {
-      if (this.worker !== worker || this.active?.request.id !== next.request.id) return;
-      this.worker = undefined;
-      this.active = undefined;
-      worker.unref();
-      void worker.terminate().catch(() => {});
-      next.resolve(null);
-      this.pump();
-    }, this.timeoutMs);
-    this.activeTimer.unref?.();
     worker.postMessage(next.request);
   }
 
   private enqueue<T>(request: WorkerRequestBody): Promise<T> {
     return new Promise<T>((resolve) => {
       const fullRequest = { ...request, id: this.nextId++ } as WorkerRequest;
-      this.queue.push({ request: fullRequest, resolve: resolve as (value: unknown) => void });
+      const item: PendingItem = {
+        request: fullRequest,
+        timer: setTimeout(() => {
+          if (this.active === item) {
+            this.active = undefined;
+            const hung = this.worker;
+            this.worker = undefined;
+            if (hung) {
+              hung.unref();
+              const termination = hung.terminate().then(
+                () => undefined,
+                () => undefined,
+              );
+              this.replacing = termination;
+              void termination.finally(() => {
+                if (this.replacing === termination) {
+                  this.replacing = undefined;
+                  this.pump();
+                }
+              });
+            }
+            resolve(null as T);
+            this.pump();
+            return;
+          }
+          const idx = this.queue.indexOf(item);
+          if (idx >= 0) {
+            this.queue.splice(idx, 1);
+            resolve(null as T);
+          }
+        }, this.timeoutMs),
+        resolve: resolve as (value: unknown) => void,
+      };
+      item.timer.unref?.();
+      this.queue.push(item);
       this.pump();
     });
   }
 
-  async readRawTable(): Promise<Buffer | null> {
-    const raw = await this.enqueue<Uint8Array | null>({ type: "table" });
-    return raw ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null;
+  readTable(): Promise<ProcessReading[] | null> {
+    return this.enqueue<ProcessReading[] | null>({ type: "table" });
   }
 
   async readPlaces(

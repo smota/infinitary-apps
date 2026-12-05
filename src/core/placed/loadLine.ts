@@ -618,9 +618,12 @@ export class LoadLine {
       );
     if (
       row.group !== row.pid &&
-      (await this.jobs()?.lead(row.pid, row.started, rows)) === row.started
-    )
+      (await this.jobs()?.lead(row.pid, row.started)) === row.started
+    ) {
+      this.check();
+      if (this.leavesForMove(taskId, row.pid, row.started)) throw this.moveRefusal();
       row.group = row.pid;
+    }
     if (row.group !== row.pid)
       throw new Error(
         "The run must ask from its own process group through infinitary-load-axi run. Run the command again through it; on Windows a run that asked that way may have taken a number whose earlier group is still running, and its next start gets another.",

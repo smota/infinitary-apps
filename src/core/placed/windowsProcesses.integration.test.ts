@@ -140,10 +140,18 @@ async function bundleStandInApp(dir: string): Promise<string> {
   writeFileSync(
     entry,
     `import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
+import { readProcesses } from ${JSON.stringify(resolve(__dirname, "./processResources.ts"))};
+import { windowsFfiWorker } from ${JSON.stringify(resolve(__dirname, "./windowsFfiWorker.ts"))};
 import { windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
 const jobs = new JobManager({ onExit: () => {} });
 const outcome = await jobs.run({ ownerId: "task", command: process.argv[2] ?? "", cwd: process.argv[3] ?? "." });
-console.log(JSON.stringify({ outcome, jobs: windowsJobs.members()?.size ?? 0 }));
+const table = await readProcesses();
+console.log(JSON.stringify({
+  outcome,
+  jobs: windowsJobs.members()?.size ?? 0,
+  workerTableCount: table?.length ?? 0,
+  workerCalls: windowsFfiWorker.tableStats()?.calls ?? 0,
+}));
 process.exit(0);
 `,
   );
@@ -267,6 +275,28 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
       expect(restarted.exists(leader)).toBe(true);
+    } finally {
+      process.kill(grandchild);
+    }
+    await expect.poll(() => windowsJobs.exists(leader)).toBe(false);
+  });
+
+  it("adopts a descendant already running before lead() is called", async () => {
+    const server = await listen();
+    const { child, first } = start(
+      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
+    );
+    const grandchild = Number(await first);
+    expect(grandchild).toBeGreaterThan(0);
+    const leader = child.pid ?? 0;
+    const started = await windowsJobs.lead(leader);
+    expect(started).toMatch(/^win:\d+$/);
+    child.stdin?.end();
+    await once(child, "exit");
+    try {
+      const restarted = new WindowsJobs();
+      expect(restarted.adopt(leader, started ?? "")).toBe(true);
+      expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
       process.kill(grandchild);
     }
@@ -414,11 +444,14 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       output += chunk.toString();
     });
     const [code] = await once(child, "exit");
-    expect({ code, ...(JSON.parse(output.trim() || "null") ?? {}) }).toMatchObject({
+    const parsed = JSON.parse(output.trim() || "null") ?? {};
+    expect({ code, ...parsed }).toMatchObject({
       code: 0,
       jobs: 1,
       outcome: { kind: "done", exitCode: 0, output: "started" },
     });
+    expect(parsed.workerTableCount).toBeGreaterThan(0);
+    expect(parsed.workerCalls).toBeGreaterThanOrEqual(1);
     await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
     const left = JSON.parse(readFileSync(join(dir, "left.json"), "utf8")) as {
       pid: number;
@@ -452,11 +485,14 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const reading = await findFolderHolders([dir], { protectDescendants: false });
     expect(reading.status).toBe("checked");
     const firstStats = windowsFfiWorker.tableStats();
-    await readProcesses();
+    const secondRows = await readProcesses();
+    expect(secondRows?.length).toBeGreaterThan(0);
     const secondStats = windowsFfiWorker.tableStats();
-    expect(firstStats?.allocations).toBeGreaterThanOrEqual(1);
+    expect(firstStats?.calls).toBeGreaterThanOrEqual(1);
+    expect(secondStats?.calls).toBe((firstStats?.calls ?? 0) + 1);
     expect(secondStats?.allocations).toBe(firstStats?.allocations);
     expect(terminateWindowsRun(pid, "win:1")).toBe("gone");
+    expect(terminateWindowsRun(4, "win:1")).toBe("refused");
     expect(alive(pid)).toBe(true);
     const holder =
       reading.status === "checked" ? reading.holders.find((row) => row.pid === pid) : undefined;

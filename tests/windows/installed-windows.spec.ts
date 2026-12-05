@@ -1458,7 +1458,7 @@ async function suspendedRunForce(): Promise<void> {
   try {
     await expect.poll(() => existsSync(heartbeat), { timeout: 30_000 }).toBe(true);
     await expect.poll(() => existsSync(reading), { timeout: 30_000 }).toBe(true);
-    const birth = readWindowsTable()?.find((row) => row.pid === pid)?.started;
+    const birth = (await readWindowsTable())?.find((row) => row.pid === pid)?.started;
     expect(birth).toMatch(/^win:/);
     const kernel32 = koffi.load("kernel32.dll");
     const ntdll = koffi.load("ntdll.dll");
