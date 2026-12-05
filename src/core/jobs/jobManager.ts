@@ -216,18 +216,29 @@ export class JobManager {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    let leading: Promise<void> | undefined;
     if (child.pid) {
-      const releaseRoot = processRoots.add(child.pid, input.ownerId);
-      // Detached, the shell leads a group numbered after it, which a program
-      // it starts in the background stays in after the shell ends. On
-      // Windows the shell leads a job instead, numbered after it the same way.
-      const started = windows ? windowsJobs.lead(child.pid) : undefined;
-      const shellEnded = !windows
-        ? this.options.shellGroups?.add(child.pid, input.ownerId)
-        : started
-          ? this.options.shellGroups?.add(child.pid, input.ownerId, started)
-          : undefined;
+      const pid = child.pid;
+      const releaseRoot = processRoots.add(pid, input.ownerId);
+      let childExited = false;
+      let shellEnded: (() => void) | undefined;
+      if (windows) {
+        // Detached, the shell leads a group numbered after it, which a program
+        // it starts in the background stays in after the shell ends. On
+        // Windows the shell leads a job instead, numbered after it the same way.
+        leading = windowsJobs
+          .lead(pid)
+          .then((started) => {
+            if (!started) return;
+            shellEnded = this.options.shellGroups?.add(pid, input.ownerId, started);
+            if (childExited) shellEnded?.();
+          })
+          .catch(() => {});
+      } else {
+        shellEnded = this.options.shellGroups?.add(pid, input.ownerId);
+      }
       child.once("exit", () => {
+        childExited = true;
         releaseRoot();
         shellEnded?.();
       });
@@ -263,6 +274,11 @@ export class JobManager {
       let exited = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
 
+      const settleOutcome = (outcome: BashOutcome) => {
+        if (leading) void leading.then(() => resolve(outcome));
+        else resolve(outcome);
+      };
+
       const becomeJob = () => {
         this.limited.delete(shellId);
         if (becameJob || exited) return;
@@ -270,7 +286,7 @@ export class JobManager {
         this.jobs.set(id, job);
         this.options.onChange?.();
         this.rows?.keep({ id, ownerId: input.ownerId, command: input.command, startedAt });
-        resolve({ kind: "job", jobId: id, tail: renderOutput(job.output) });
+        settleOutcome({ kind: "job", jobId: id, tail: renderOutput(job.output) });
       };
 
       child.on("error", (error) => {
@@ -289,7 +305,7 @@ export class JobManager {
         if (becameJob && job.stoppedBy === "quit" && signal === null)
           this.rows?.forget(id, input.ownerId);
         if (!becameJob) {
-          resolve({ kind: "done", exitCode: code, output: renderOutput(job.output) });
+          settleOutcome({ kind: "done", exitCode: code, output: renderOutput(job.output) });
           return;
         }
         if (job.stoppedBy) return;

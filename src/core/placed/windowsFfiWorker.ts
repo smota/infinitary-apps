@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
-import type { ProcessReading } from "./processResources";
+import { RESOURCE_READ_TIMEOUT_MS } from "@shared/resources";
+import koffi from "koffi";
 import type { WindowsPlaces } from "./windowsProcesses";
 
 const WORKER_CONSTANTS = {
@@ -10,11 +11,8 @@ const WORKER_CONSTANTS = {
   STATUS_INFO_LENGTH_MISMATCH: -1073741820,
   SPI_NEXT: 0x00,
   SPI_CREATE_TIME: 0x20,
-  SPI_USER_TIME: 0x28,
-  SPI_KERNEL_TIME: 0x30,
   SPI_PID: 0x50,
   SPI_PARENT: 0x58,
-  SPI_WORKING_SET: 0x90,
   PROCESS_TERMINATE: 0x0001,
   PROCESS_VM_READ: 0x0010,
   PROCESS_SET_QUOTA: 0x0100,
@@ -32,15 +30,13 @@ const WORKER_CONSTANTS = {
 const WINDOWS_FFI_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const C = workerData.constants;
-const FILETIME_EPOCH_MS = BigInt(C.FILETIME_EPOCH_MS);
-const TICKS_PER_MS = BigInt(C.TICKS_PER_MS);
 
 let native;
 function system() {
   if (native) return native;
-  const koffi = require(workerData.koffiPath);
-  const ntdll = koffi.load("ntdll.dll");
-  const kernel32 = koffi.load("kernel32.dll");
+  const koffiMod = require(workerData.koffiPath);
+  const ntdll = koffiMod.load("ntdll.dll");
+  const kernel32 = koffiMod.load("kernel32.dll");
   native = {
     querySystem: ntdll.func(
       "int32_t __stdcall NtQuerySystemInformation(int32_t kind, _Out_ void *buffer, uint32_t size, _Out_ uint32_t *needed)",
@@ -57,6 +53,9 @@ function system() {
     imageName: kernel32.func(
       "int32_t __stdcall QueryFullProcessImageNameW(void *process, uint32_t flags, _Out_ void *buffer, _Inout_ uint32_t *size)",
     ),
+    processTimes: kernel32.func(
+      "int32_t __stdcall GetProcessTimes(void *process, _Out_ void *created, _Out_ void *exited, _Out_ void *kernel, _Out_ void *user)",
+    ),
     closeHandle: kernel32.func("int32_t __stdcall CloseHandle(void *handle)"),
     openJob: kernel32.func(
       "void * __stdcall OpenJobObjectW(uint32_t access, int32_t inherit, const char16_t *name)",
@@ -68,64 +67,34 @@ function system() {
 
 // Reused across calls so NtQuerySystemInformation avoids STATUS_INFO_LENGTH_MISMATCH after initial sizing.
 let tableBuffer = Buffer.alloc(C.INITIAL_TABLE_BYTES);
+let tableAllocations = 1;
 const pathBuffer = Buffer.alloc(C.PATH_CHARACTERS * 2);
 const basicBuffer = Buffer.alloc(C.BASIC_INFORMATION_BYTES);
 const ptrBuffer = Buffer.alloc(8);
 const textBuffer = Buffer.alloc(16);
+const createdBuffer = Buffer.alloc(8);
+const exitedBuffer = Buffer.alloc(8);
+const kernelBuffer = Buffer.alloc(8);
+const userBuffer = Buffer.alloc(8);
 
 function windowsFolder(path) {
   const plain = path.replace(/^\\\\\\\\\\?\\\\/, "");
   return /^[A-Za-z]:\\\\$/.test(plain) ? plain : plain.replace(/[\\\\/]+$/, "");
 }
 
-function parseTable(buffer) {
-  const rows = [];
-  for (let offset = 0; offset + C.SPI_WORKING_SET + 8 <= buffer.length; ) {
-    const pid = Number(buffer.readBigUInt64LE(offset + C.SPI_PID));
-    const created = buffer.readBigInt64LE(offset + C.SPI_CREATE_TIME);
-    if (pid > 0) {
-      const cpu =
-        buffer.readBigInt64LE(offset + C.SPI_USER_TIME) +
-        buffer.readBigInt64LE(offset + C.SPI_KERNEL_TIME);
-      const row = {
-        pid,
-        parent: Number(buffer.readBigUInt64LE(offset + C.SPI_PARENT)),
-        group: 0,
-        started: "win:" + created.toString(),
-        cpuMs: Number(cpu) / Number(TICKS_PER_MS),
-        residentBytes: Number(buffer.readBigUInt64LE(offset + C.SPI_WORKING_SET)),
-        created,
-        ...(created > 0n ? { bornMs: Number(created / TICKS_PER_MS - FILETIME_EPOCH_MS) } : {}),
-      };
-      if (!Number.isSafeInteger(row.pid) || !Number.isSafeInteger(row.residentBytes)) return null;
-      rows.push(row);
-    }
-    const next = buffer.readUInt32LE(offset + C.SPI_NEXT);
-    if (next === 0) break;
-    offset += next;
-  }
-  if (!rows.length) return null;
-  const byPid = new Map(rows.map((row) => [row.pid, row]));
-  return rows.map(({ created, ...row }) => {
-    const parent = byPid.get(row.parent);
-    return !parent || parent.pid === row.pid || parent.created > created
-      ? { ...row, parent: 0 }
-      : row;
-  });
-}
-
-function readTable() {
+function querySystemBytes() {
   try {
     const { querySystem } = system();
     for (let attempt = 0; attempt < 8; attempt++) {
       const needed = [0];
       const status = querySystem(C.SYSTEM_PROCESS_INFORMATION, tableBuffer, tableBuffer.length, needed);
       if (status === 0) {
-        return parseTable(tableBuffer.subarray(0, needed[0] || tableBuffer.length));
+        return tableBuffer.subarray(0, needed[0] || tableBuffer.length);
       }
       if (status !== C.STATUS_INFO_LENGTH_MISMATCH) return null;
       const nextSize = Math.max(tableBuffer.length * 2, (needed[0] ?? 0) + C.TABLE_GROW_PAD_BYTES);
       tableBuffer = Buffer.alloc(nextSize);
+      tableAllocations += 1;
     }
     return null;
   } catch {
@@ -142,6 +111,12 @@ function withProcess(pid, access, read) {
   } finally {
     closeHandle(proc);
   }
+}
+
+function birthOf(proc) {
+  if (!system().processTimes(proc, createdBuffer, exitedBuffer, kernelBuffer, userBuffer))
+    return undefined;
+  return "win:" + createdBuffer.readBigInt64LE(0).toString();
 }
 
 function readPointer(proc, address) {
@@ -182,14 +157,20 @@ function readPlaces(pids, withImage) {
   for (const pid of pids) {
     const read =
       withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION | C.PROCESS_VM_READ, (proc) => {
+        const started = birthOf(proc);
         const folder = workingFolder(proc);
         const image = withImage ? imagePath(proc) : undefined;
-        return { ...(folder ? { folder } : {}), ...(image ? { image } : {}) };
+        return {
+          ...(folder ? { folder } : {}),
+          ...(image ? { image } : {}),
+          ...(started ? { started } : {}),
+        };
       }) ??
       (withImage
         ? withProcess(pid, C.PROCESS_QUERY_LIMITED_INFORMATION, (proc) => {
+            const started = birthOf(proc);
             const image = imagePath(proc);
-            return image ? { image } : {};
+            return image ? { image, ...(started ? { started } : {}) } : {};
           })
         : undefined);
     if (read && (read.folder || read.image)) entries.push([pid, read]);
@@ -197,48 +178,101 @@ function readPlaces(pids, withImage) {
   return entries;
 }
 
-function joinStarted(jobName, leader) {
+function collectDescendantsFromRaw(buffer, leader, leaderStarted) {
+  const rows = [];
+  for (let offset = 0; offset + C.SPI_PARENT + 8 <= buffer.length; ) {
+    const pid = Number(buffer.readBigUInt64LE(offset + C.SPI_PID));
+    const created = buffer.readBigInt64LE(offset + C.SPI_CREATE_TIME);
+    if (pid > 0) {
+      rows.push({
+        pid,
+        parent: Number(buffer.readBigUInt64LE(offset + C.SPI_PARENT)),
+        created,
+        started: "win:" + created.toString(),
+      });
+    }
+    const next = buffer.readUInt32LE(offset + C.SPI_NEXT);
+    if (next === 0) break;
+    offset += next;
+  }
+  const leaderBirth = BigInt(leaderStarted.replace(/^win:/, ""));
+  const leaderRow = rows.find((row) => row.pid === leader);
+  if (leaderRow && leaderRow.started !== leaderStarted) return [];
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  const children = new Map();
+  for (const row of rows) {
+    const parentRow = byPid.get(row.parent);
+    const validParent = parentRow
+      ? parentRow.pid !== row.pid && parentRow.created <= row.created
+      : row.parent === leader && row.created >= leaderBirth;
+    if (!validParent) continue;
+    const list = children.get(row.parent);
+    if (list) list.push(row);
+    else children.set(row.parent, [row]);
+  }
+  const pending = [...(children.get(leader) ?? [])];
+  const seen = new Set([leader]);
+  const descendants = [];
+  for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
+    if (seen.has(item.pid)) continue;
+    seen.add(item.pid);
+    descendants.push({ pid: item.pid, started: item.started });
+    const next = children.get(item.pid);
+    if (next) pending.push(...next);
+  }
+  return descendants;
+}
+
+function joinStarted(jobName, leader, leaderStarted, snapshot) {
   try {
     const nativeApi = system();
     const job = nativeApi.openJob(C.JOB_ACCESS, 0, jobName);
-    if (!job) return;
+    if (!job) return false;
     try {
-      const rows = readTable();
-      if (!rows) return;
-      const children = new Map();
-      for (const row of rows) {
-        const list = children.get(row.parent);
-        if (list) list.push(row.pid);
-        else children.set(row.parent, [row.pid]);
+      let targets = snapshot;
+      if (!targets) {
+        const raw = querySystemBytes();
+        if (!raw) return false;
+        targets = collectDescendantsFromRaw(raw, leader, leaderStarted);
       }
-      const pending = [...(children.get(leader) ?? [])];
-      const seen = new Set([leader]);
-      for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
-        if (seen.has(pid)) continue;
-        seen.add(pid);
-        withProcess(pid, C.PROCESS_SET_QUOTA | C.PROCESS_TERMINATE, (proc) =>
-          nativeApi.assign(job, proc),
+      for (const target of targets) {
+        withProcess(
+          target.pid,
+          C.PROCESS_SET_QUOTA | C.PROCESS_TERMINATE | C.PROCESS_QUERY_LIMITED_INFORMATION,
+          (proc) => {
+            if (birthOf(proc) !== target.started) return;
+            nativeApi.assign(job, proc);
+          },
         );
-        const next = children.get(pid);
-        if (next) pending.push(...next);
       }
+      return true;
     } finally {
       nativeApi.closeHandle(job);
     }
   } catch {
-    // Job may already have ended before adoption ran.
+    return false;
   }
 }
 
 parentPort.on("message", (msg) => {
   try {
     if (msg.type === "table") {
-      parentPort.postMessage({ id: msg.id, value: readTable() });
+      const raw = querySystemBytes();
+      if (!raw) {
+        parentPort.postMessage({ id: msg.id, value: null });
+        return;
+      }
+      const copy = new Uint8Array(raw.length);
+      copy.set(raw);
+      parentPort.postMessage(
+        { id: msg.id, value: copy, stats: { allocations: tableAllocations, bufferBytes: tableBuffer.length } },
+        [copy.buffer],
+      );
     } else if (msg.type === "places") {
       parentPort.postMessage({ id: msg.id, value: readPlaces(msg.pids, msg.image) });
     } else if (msg.type === "joinStarted") {
-      joinStarted(msg.jobName, msg.leader);
-      parentPort.postMessage({ id: msg.id, value: undefined });
+      const ok = joinStarted(msg.jobName, msg.leader, msg.leaderStarted, msg.descendants);
+      parentPort.postMessage({ id: msg.id, value: ok });
     }
   } catch {
     parentPort.postMessage({ id: msg.id, value: null });
@@ -246,10 +280,18 @@ parentPort.on("message", (msg) => {
 });
 `;
 
+export type DescendantTarget = { pid: number; started: string };
+
 type WorkerRequestBody =
   | { type: "table" }
   | { type: "places"; pids: number[]; image: boolean }
-  | { type: "joinStarted"; jobName: string; leader: number };
+  | {
+      type: "joinStarted";
+      jobName: string;
+      leader: number;
+      leaderStarted: string;
+      descendants?: DescendantTarget[];
+    };
 
 type WorkerRequest = WorkerRequestBody & { id: number };
 
@@ -260,21 +302,47 @@ type PendingItem = {
 
 function resolveKoffiPath(): string | undefined {
   try {
-    return createRequire(import.meta.url).resolve("koffi");
+    const req = createRequire(import.meta.url);
+    try {
+      return req.resolve("koffi");
+    } catch {
+      // Bundled stand-in entries outside the worktree rewrite only static `koffi` imports.
+      for (const entry of Object.values(req.cache)) {
+        if (entry?.exports === koffi && entry.filename) return entry.filename;
+      }
+      return undefined;
+    }
   } catch {
     return undefined;
   }
 }
 
+export type WorkerTableStats = { allocations: number; bufferBytes: number };
+
 /**
  * Single persistent, lazy-started worker thread for Windows FFI queries.
- * Requests run FIFO so `joinStarted` completes before any subsequent `readTable`.
+ * Requests run FIFO with bounded waits and unref'd idle lifetime.
  */
 export class WindowsFfiWorkerClient {
   private worker: Worker | undefined;
   private nextId = 1;
   private active: PendingItem | undefined;
+  private activeTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly queue: PendingItem[] = [];
+  private lastTableStats: WorkerTableStats | undefined;
+
+  constructor(private readonly timeoutMs: number = RESOURCE_READ_TIMEOUT_MS) {}
+
+  tableStats(): WorkerTableStats | undefined {
+    return this.lastTableStats;
+  }
+
+  private clearActiveTimer(): void {
+    if (this.activeTimer) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = undefined;
+    }
+  }
 
   private ensureWorker(): Worker | undefined {
     if (this.worker) return this.worker;
@@ -285,23 +353,28 @@ export class WindowsFfiWorkerClient {
         eval: true,
         workerData: { koffiPath, constants: WORKER_CONSTANTS },
       });
-      worker.unref();
-      worker.on("message", (reply: { id: number; value: unknown }) => {
+      worker.on("message", (reply: { id: number; value: unknown; stats?: WorkerTableStats }) => {
+        if (this.worker !== worker) return;
         if (!this.active || this.active.request.id !== reply.id) return;
+        this.clearActiveTimer();
+        if (reply.stats) this.lastTableStats = reply.stats;
         const done = this.active;
         this.active = undefined;
         done.resolve(reply.value);
         this.pump();
       });
-      const failAll = () => {
-        if (this.worker === worker) this.worker = undefined;
+      const failWorker = () => {
+        if (this.worker !== worker) return;
+        this.worker = undefined;
+        this.clearActiveTimer();
         const current = this.active;
         this.active = undefined;
         current?.resolve(null);
         for (const item of this.queue.splice(0)) item.resolve(null);
       };
-      worker.on("error", failAll);
-      worker.on("exit", failAll);
+      worker.on("error", failWorker);
+      worker.on("exit", failWorker);
+      worker.unref();
       this.worker = worker;
       return worker;
     } catch {
@@ -310,15 +383,34 @@ export class WindowsFfiWorkerClient {
   }
 
   private pump(): void {
-    if (this.active || this.queue.length === 0) return;
+    if (this.active) return;
+    if (this.queue.length === 0) {
+      this.worker?.unref();
+      return;
+    }
     const worker = this.ensureWorker();
     if (!worker) {
       for (const item of this.queue.splice(0)) item.resolve(null);
       return;
     }
     const next = this.queue.shift();
-    if (!next) return;
+    if (!next) {
+      worker.unref();
+      return;
+    }
     this.active = next;
+    worker.ref();
+    this.clearActiveTimer();
+    this.activeTimer = setTimeout(() => {
+      if (this.worker !== worker || this.active?.request.id !== next.request.id) return;
+      this.worker = undefined;
+      this.active = undefined;
+      worker.unref();
+      void worker.terminate().catch(() => {});
+      next.resolve(null);
+      this.pump();
+    }, this.timeoutMs);
+    this.activeTimer.unref?.();
     worker.postMessage(next.request);
   }
 
@@ -330,8 +422,9 @@ export class WindowsFfiWorkerClient {
     });
   }
 
-  readTable(): Promise<ProcessReading[] | null> {
-    return this.enqueue<ProcessReading[] | null>({ type: "table" });
+  async readRawTable(): Promise<Buffer | null> {
+    const raw = await this.enqueue<Uint8Array | null>({ type: "table" });
+    return raw ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null;
   }
 
   async readPlaces(
@@ -347,8 +440,20 @@ export class WindowsFfiWorkerClient {
     return entries ? new Map(entries) : null;
   }
 
-  joinStarted(jobName: string, leader: number): Promise<void> {
-    return this.enqueue<void>({ type: "joinStarted", jobName, leader });
+  async joinStarted(
+    jobName: string,
+    leader: number,
+    leaderStarted: string,
+    descendants?: DescendantTarget[],
+  ): Promise<boolean> {
+    const result = await this.enqueue<boolean | null>({
+      type: "joinStarted",
+      jobName,
+      leader,
+      leaderStarted,
+      ...(descendants ? { descendants } : {}),
+    });
+    return result === true;
   }
 }
 

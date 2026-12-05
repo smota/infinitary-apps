@@ -147,7 +147,11 @@ export function loadGroupExists(group: number): boolean {
 
 /** The Windows jobs a heavy run's group is (`WindowsJobs`). */
 export type LoadJobs = {
-  lead: (pid: number, started: string) => string | undefined;
+  lead: (
+    pid: number,
+    started: string,
+    rows?: readonly ProcessReading[],
+  ) => Promise<string | undefined> | string | undefined;
   adopt: (pid: number, started: string) => boolean;
 };
 
@@ -612,7 +616,10 @@ export class LoadLine {
       throw new Error(
         `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
       );
-    if (row.group !== row.pid && this.jobs()?.lead(row.pid, row.started) === row.started)
+    if (
+      row.group !== row.pid &&
+      (await this.jobs()?.lead(row.pid, row.started, rows)) === row.started
+    )
       row.group = row.pid;
     if (row.group !== row.pid)
       throw new Error(

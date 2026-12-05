@@ -21,7 +21,13 @@ import { JOURNAL_FILE, LoadLine } from "./loadLine";
 import { loopbackCaller } from "./loopbackCaller";
 import { descendsFrom, readProcesses } from "./processResources";
 import { ShellGroups } from "./shellGroups";
-import { readWindowsLoopbackOwners, WindowsJobs, windowsJobs } from "./windowsProcesses";
+import {
+  readWindowsLoopbackOwners,
+  terminateWindowsRun,
+  WindowsJobs,
+  windowsJobs,
+} from "./windowsProcesses";
+import { windowsFfiWorker } from "./windowsFfiWorker";
 import { readWorkingFolders } from "./workingFolders";
 
 // Each case starts two or three Node programs and reads the table a few times.
@@ -134,9 +140,10 @@ async function bundleStandInApp(dir: string): Promise<string> {
   writeFileSync(
     entry,
     `import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
+import { windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
 const jobs = new JobManager({ onExit: () => {} });
 const outcome = await jobs.run({ ownerId: "task", command: process.argv[2] ?? "", cwd: process.argv[3] ?? "." });
-console.log(JSON.stringify(outcome));
+console.log(JSON.stringify({ outcome, jobs: windowsJobs.members()?.size ?? 0 }));
 process.exit(0);
 `,
   );
@@ -229,7 +236,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     );
     expect(await first).toBe("ready");
     const leader = child.pid ?? 0;
-    const started = windowsJobs.lead(leader);
+    const started = await windowsJobs.lead(leader);
     expect(started).toMatch(/^win:\d+$/);
     const grandchildPid = new Promise<number>((resolve) =>
       child.stdout?.on("data", (chunk) => {
@@ -407,8 +414,9 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       output += chunk.toString();
     });
     const [code] = await once(child, "exit");
-    expect({ code, outcome: JSON.parse(output.trim() || "null") }).toMatchObject({
+    expect({ code, ...(JSON.parse(output.trim() || "null") ?? {}) }).toMatchObject({
       code: 0,
+      jobs: 1,
       outcome: { kind: "done", exitCode: 0, output: "started" },
     });
     await expect.poll(() => existsSync(join(dir, "left.json")), { timeout: 30_000 }).toBe(true);
@@ -443,6 +451,13 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     expect(folders?.get(pid)?.toLowerCase()).toBe(realpathSync(dir).toLowerCase());
     const reading = await findFolderHolders([dir], { protectDescendants: false });
     expect(reading.status).toBe("checked");
+    const firstStats = windowsFfiWorker.tableStats();
+    await readProcesses();
+    const secondStats = windowsFfiWorker.tableStats();
+    expect(firstStats?.allocations).toBeGreaterThanOrEqual(1);
+    expect(secondStats?.allocations).toBe(firstStats?.allocations);
+    expect(terminateWindowsRun(pid, "win:1")).toBe("gone");
+    expect(alive(pid)).toBe(true);
     const holder =
       reading.status === "checked" ? reading.holders.find((row) => row.pid === pid) : undefined;
     expect(holder?.name.toLowerCase()).toBe("node.exe");

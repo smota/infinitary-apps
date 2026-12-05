@@ -246,14 +246,18 @@ describe("a Claude crewmate's shell on Windows", () => {
     expect(inCrewShell(later, new Map([[WIN_SHELL, later]]), shells)).toBe(false);
   });
 
-  it("passes the already-read process table to lead so claiming a shell group avoids a duplicate table read", async () => {
+  it("reads the process table once and forwards those rows to lead when claiming a shell group", async () => {
     const groups = new ShellGroups();
     const rows = winRows(11208);
+    let readCount = 0;
     let receivedRows: readonly ProcessReading[] | undefined;
     const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
       appPid: WIN_APP,
       platform: "win32",
-      read: async () => rows,
+      read: async () => {
+        readCount += 1;
+        return rows;
+      },
       jobs: {
         lead: (_pid, started, table) => {
           receivedRows = table;
@@ -262,6 +266,7 @@ describe("a Claude crewmate's shell on Windows", () => {
       },
     });
     expect(claimed).toBe(true);
+    expect(readCount).toBe(1);
     expect(receivedRows).toBe(rows);
   });
 

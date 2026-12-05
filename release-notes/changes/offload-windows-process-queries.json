@@ -4,9 +4,9 @@
       "id": "offload-windows-process-queries",
       "kind": "fix",
       "area": "other",
-      "title": "Windows no longer pauses every two seconds while tracking running tasks",
-      "body": "On a Windows PC, Infinitary checks running programs and their working folders every two seconds and puts new commands into process jobs. Those checks ran on the app's main thread, causing brief input pauses. They now run in a background worker, keeping the window responsive while tracking the same programs.",
-      "noPicture": "The fix moves Windows process and working-folder queries to a background worker, with no change to how any view looks.",
+      "title": "Windows process, folder, and job-adoption queries run off the main thread",
+      "body": "On a Windows PC, reading the process table, reading process working folders, and adopting already-started children into a new job now run in a background worker with an adaptively sized buffer, and claiming a crew shell reuses the process table it already read instead of querying Windows twice.",
+      "noPicture": "The fix moves Windows process, working-folder, and job-adoption queries to a background worker, with no change to how any view looks.",
       "provenance": { "origin": "change" }
     }
   ],

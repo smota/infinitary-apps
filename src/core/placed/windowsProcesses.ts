@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import koffi from "koffi";
 import type { ProcessReading } from "./processResources";
-import { windowsFfiWorker } from "./windowsFfiWorker";
+import { type DescendantTarget, windowsFfiWorker } from "./windowsFfiWorker";
 
 /**
  * What Windows lists of its programs, read from the system itself rather
@@ -191,6 +191,7 @@ type Native = {
     user: Buffer,
   ) => number;
   closeHandle: (handle: Handle) => number;
+  terminateProcess: (process: Handle, exitCode: number) => number;
   currentProcess: () => Handle;
   resumeProcess: (process: Handle) => number;
   createJob: (attributes: null, name: string) => Handle;
@@ -221,6 +222,9 @@ function system(): Native {
       "int32_t __stdcall GetProcessTimes(void *process, _Out_ void *created, _Out_ void *exited, _Out_ void *kernel, _Out_ void *user)",
     ),
     closeHandle: kernel32.func("int32_t __stdcall CloseHandle(void *handle)"),
+    terminateProcess: kernel32.func(
+      "int32_t __stdcall TerminateProcess(void *process, uint32_t exitCode)",
+    ),
     // i18n-exempt: a native function signature, never shown to a person.
     currentProcess: kernel32.func("void * __stdcall GetCurrentProcess()"),
     // i18n-exempt: a native function signature, never shown to a person.
@@ -299,14 +303,8 @@ function withProcess<T>(pid: number, access: number, read: (process: Handle) => 
   }
 }
 
-/** A folder as Windows writes it, without the `\\?\` prefix or a trailing separator below its drive. */
-export function windowsFolder(path: string): string {
-  const plain = path.replace(/^\\\\\?\\/, "");
-  return /^[A-Za-z]:\\$/.test(plain) ? plain : plain.replace(/[\\/]+$/, "");
-}
-
-/** What one program of this account works in and runs: its working folder and its program file. */
-export type WindowsPlaces = { folder?: string; image?: string };
+/** What one program of this account works in and runs: its working folder, program file, and birth. */
+export type WindowsPlaces = { folder?: string; image?: string; started?: string };
 
 /**
  * Each program's working folder and, when `image` is asked for, its
@@ -394,27 +392,59 @@ export function resumeWindowsRun(pid: number, birth: string): "resumed" | "other
 }
 
 /**
+ * Ends a Windows program through a handle verified against `birth`, so a
+ * replacement program that later took `pid` is never terminated.
+ */
+export function terminateWindowsRun(pid: number, birth: string): "sent" | "gone" | "refused" {
+  try {
+    const native = system();
+    const process = native.openProcess(
+      PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+      0,
+      pid,
+    );
+    if (!process) return "gone";
+    try {
+      const born = birthOf(process);
+      if (born === undefined) return "refused";
+      if (born !== birth) return "gone";
+      return native.terminateProcess(process, 1) !== 0 ? "sent" : "refused";
+    } finally {
+      native.closeHandle(process);
+    }
+  } catch {
+    return "refused";
+  }
+}
+
+/**
  * The programs the leader started before it joined its job, and theirs:
  * the app can only put a program in a job once it runs, by which time it
  * may have started one (Git Bash's launcher starts its bash at once).
  */
-function joinStartedFromRows(
-  job: Handle,
+function descendantsFromRows(
   leader: number,
+  leaderStarted: string,
   rows: readonly ProcessReading[],
-): void {
-  const children = new Map<number, number[]>();
-  for (const row of rows) children.set(row.parent, [...(children.get(row.parent) ?? []), row.pid]);
+): DescendantTarget[] {
+  const leaderRow = rows.find((row) => row.pid === leader);
+  if (leaderRow && leaderRow.started !== leaderStarted) return [];
+  const children = new Map<number, ProcessReading[]>();
+  for (const row of rows) {
+    const list = children.get(row.parent);
+    if (list) list.push(row);
+    else children.set(row.parent, [row]);
+  }
   const pending = [...(children.get(leader) ?? [])];
   const seen = new Set<number>([leader]);
-  for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    withProcess(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE, (process) =>
-      system().assign(job, process),
-    );
-    pending.push(...(children.get(pid) ?? []));
+  const targets: DescendantTarget[] = [];
+  for (let row = pending.pop(); row !== undefined; row = pending.pop()) {
+    if (seen.has(row.pid)) continue;
+    seen.add(row.pid);
+    if (row.started) targets.push({ pid: row.pid, started: row.started });
+    pending.push(...(children.get(row.pid) ?? []));
   }
+  return targets;
 }
 
 function jobMembers(job: Handle): number[] | null {
@@ -452,23 +482,30 @@ export class WindowsJobs {
    * or undefined when the app cannot reach it, it has ended, or a job the app
    * keeps under its number still holds a program.
    */
-  lead(pid: number, started?: string, rows?: readonly ProcessReading[]): string | undefined {
+  async lead(
+    pid: number,
+    started?: string,
+    rows?: readonly ProcessReading[],
+  ): Promise<string | undefined> {
     const held = this.jobs.get(pid);
     if (held && held.started === started) return started;
+    let name: string | undefined;
+    let birth: string | undefined;
     try {
       const { createJob, assign, closeHandle } = system();
-      return withProcess(
+      birth = withProcess(
         pid,
         PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
         (process) => {
-          const birth = birthOf(process);
-          if (!birth || (started !== undefined && birth !== started)) return undefined;
-          if (held?.started === birth) return birth;
+          const born = birthOf(process);
+          if (!born || (started !== undefined && born !== started)) return undefined;
+          if (held?.started === born) return born;
           // Windows may give an ended leader's number to a new program while
           // its job still holds a program; that job keeps its group, and the
           // new program leads none.
           if (held && jobMembers(held.handle)?.length !== 0) return undefined;
-          const job = createJob(null, jobName(pid, birth));
+          name = jobName(pid, born);
+          const job = createJob(null, name);
           if (!job) return undefined;
           // The job sets no rule, not even leaving on request: Git Bash's
           // programs leave every job that allows it, which would let a
@@ -480,15 +517,21 @@ export class WindowsJobs {
           if (held) closeHandle(held.handle);
           // Kept in the order made, which `groupsFromJobs` reads for nesting.
           this.jobs.delete(pid);
-          this.jobs.set(pid, { handle: job, started: birth });
-          if (rows) joinStartedFromRows(job, pid, rows);
-          else void windowsFfiWorker.joinStarted(jobName(pid, birth), pid).catch(() => {});
-          return birth;
+          this.jobs.set(pid, { handle: job, started: born });
+          return born;
         },
       );
     } catch {
       return undefined;
     }
+    if (!birth) return undefined;
+    if (name) {
+      const targets = rows ? descendantsFromRows(pid, birth, rows) : undefined;
+      if (!targets || targets.length > 0) {
+        await windowsFfiWorker.joinStarted(name, pid, birth, targets);
+      }
+    }
+    return birth;
   }
 
   /** Find a job the app made before it restarted, while a program is still in it. */
@@ -549,7 +592,8 @@ export async function readWindowsProcesses(
   jobs: WindowsJobs = windowsJobs,
 ): Promise<ProcessReading[] | null> {
   // Run table read on the worker first so any queued `joinStarted` finishes before `jobs.members()`.
-  const rows = await windowsFfiWorker.readTable();
+  const raw = await windowsFfiWorker.readRawTable();
+  const rows = raw ? processesFromSystemInformation(raw) : null;
   const lists = jobs.members();
   if (!rows || !lists) return null;
   const groups = groupsFromJobs(lists);

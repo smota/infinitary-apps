@@ -5,7 +5,7 @@ import { cutText } from "@shared/textCut";
 import { hostPlatform } from "../platform";
 import { procOpenFiles, procPids, readLsof } from "./openFiles";
 import { descendsFrom, type ProcessReading, readProcesses } from "./processResources";
-import { programName, readWindowsPlaces } from "./windowsProcesses";
+import { programName, readWindowsPlaces, terminateWindowsRun } from "./windowsProcesses";
 import { prefixesOf, under } from "./workingFolders";
 
 /**
@@ -97,14 +97,20 @@ async function procHolders(
  * removed. A file a program holds open there without either is not read.
  */
 async function windowsHolders(
-  pids: readonly number[],
+  rows: readonly ProcessReading[],
   prefixes: readonly string[],
   excluded: readonly string[],
 ): Promise<Map<number, string> | null> {
-  const places = await readWindowsPlaces(pids, { image: true });
+  const places = await readWindowsPlaces(
+    rows.map((row) => row.pid),
+    { image: true },
+  );
   if (!places) return null;
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
   const holders = new Map<number, string>();
-  for (const [pid, { folder, image }] of places) {
+  for (const [pid, { folder, image, started }] of places) {
+    const expected = byPid.get(pid)?.started;
+    if (expected && started !== expected) continue;
     const held = [folder, image].filter((name): name is string => name !== undefined);
     if (held.some((name) => under(name, prefixes) && !under(name, excluded)))
       holders.set(pid, image ? programName(image) : "");
@@ -164,11 +170,7 @@ export async function findFolderHolders(
     platform === "darwin"
       ? await lsofHolders(prefixes, excluded)
       : platform === "win32"
-        ? await windowsHolders(
-            (listed ?? []).map((row) => row.pid),
-            prefixes,
-            excluded,
-          )
+        ? await windowsHolders(listed ?? [], prefixes, excluded)
         : await procHolders(prefixes, excluded);
   if (!named) return { status: "unreadable" };
   if (named.size === 0) return { status: "checked", holders: [] };
@@ -255,7 +257,11 @@ export async function endHolder(
   });
   const before = await birthOf(holder.pid, read);
   if (before !== holder.started) return result(before === null ? "survived" : "gone");
-  const term = signal(holder.pid, "SIGTERM");
+  const sendSignal = (name: NodeJS.Signals) =>
+    !options.processes && hostPlatform() === "win32"
+      ? terminateWindowsRun(holder.pid, holder.started)
+      : signal(holder.pid, name);
+  const term = sendSignal("SIGTERM");
   if (term !== "sent") return result(term === "gone" ? "gone" : "survived");
   if (options.continueAfterTerm && (await birthOf(holder.pid, read)) === holder.started)
     signal(holder.pid, "SIGCONT");
@@ -263,7 +269,7 @@ export async function endHolder(
     return result("ended");
   const still = await birthOf(holder.pid, read);
   if (still !== holder.started) return result(still === null ? "survived" : "ended");
-  const kill = signal(holder.pid, "SIGKILL");
+  const kill = sendSignal("SIGKILL");
   if (kill !== "sent") return result(kill === "gone" ? "ended" : "survived");
   return (await goneWithin(holder, KILL_WAIT_MS, wait, read))
     ? result("killed")

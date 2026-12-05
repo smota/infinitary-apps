@@ -1,7 +1,7 @@
 import { hostPlatform } from "../platform";
 import { TaskService } from "../tasks/taskService";
 import { descendsFrom, type ProcessReading, readProcesses } from "./processResources";
-import { type WindowsJobs, windowsJobs } from "./windowsProcesses";
+import { windowsJobs } from "./windowsProcesses";
 
 /**
  * A crewmate shell's own process group (docs/axi-commands.md, "Never the
@@ -97,7 +97,13 @@ export async function claimShellGroup(
     appPid?: number;
     read?: () => Promise<ProcessReading[] | null>;
     platform?: NodeJS.Platform;
-    jobs?: Pick<WindowsJobs, "lead">;
+    jobs?: {
+      lead: (
+        pid: number,
+        started?: string,
+        rows?: readonly ProcessReading[],
+      ) => Promise<string | undefined> | string | undefined;
+    };
   } = {},
 ): Promise<boolean> {
   const rows = await (options.read ?? readProcesses)();
@@ -107,7 +113,7 @@ export async function claimShellGroup(
   if (!row || row.exited) return false;
   if ((options.platform ?? hostPlatform()) === "win32") {
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
-    const started = (options.jobs ?? windowsJobs).lead(pid, row.started, rows);
+    const started = await (options.jobs ?? windowsJobs).lead(pid, row.started, rows);
     if (!started) return false;
     groups.add(pid, owner, started);
     return true;

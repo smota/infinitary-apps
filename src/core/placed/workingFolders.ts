@@ -58,6 +58,7 @@ export function workingFoldersFromLsof(text: string): Map<number, string> {
  */
 export async function readWorkingFolders(
   pids: readonly number[],
+  expectedBirths?: ReadonlyMap<number, string>,
 ): Promise<Map<number, string> | null> {
   const platform = hostPlatform();
   if (platform === "darwin") {
@@ -72,7 +73,12 @@ export async function readWorkingFolders(
     const places = await readWindowsPlaces(pids, { image: false });
     if (!places) return null;
     return new Map(
-      [...places].flatMap(([pid, place]) => (place.folder ? [[pid, place.folder] as const] : [])),
+      [...places].flatMap(([pid, place]) => {
+        if (!place.folder) return [];
+        const expected = expectedBirths?.get(pid);
+        if (expected && place.started !== expected) return [];
+        return [[pid, place.folder] as const];
+      }),
     );
   }
   if (platform !== "linux") return null;

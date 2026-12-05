@@ -169,7 +169,13 @@ export class ResourceSampler {
       folders: work ? [work, temp] : [temp],
     }));
     if (tasks.length === 0) return new Map();
-    const folders = await readWorkingFolders(rows.map((row) => row.pid)).catch(() => null);
+    const expectedBirths = new Map(
+      rows.flatMap((row) => (row.started ? [[row.pid, row.started] as const] : [])),
+    );
+    const folders = await readWorkingFolders(
+      rows.map((row) => row.pid),
+      expectedBirths,
+    ).catch(() => null);
     return folders ? folderOwners(folders, tasks) : new Map();
   }
 
