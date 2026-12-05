@@ -1,4 +1,4 @@
-import { open, stat } from "node:fs/promises";
+import { lstat, open, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
@@ -45,25 +45,7 @@ export async function tryResolveDispatchBaseFast(
   const layout = await readGitLayout(repo, signal);
   if (!layout || signal?.aborted) return undefined;
 
-  if (typeof process.getuid === "function") {
-    const uid = process.getuid();
-    const [repoInfo, gitInfo, commonInfo] = await Promise.all([
-      stat(repo).catch(() => null),
-      stat(layout.gitDir).catch(() => null),
-      stat(layout.commonDir).catch(() => null),
-    ]);
-    if (
-      !repoInfo ||
-      !gitInfo ||
-      !commonInfo ||
-      repoInfo.uid !== uid ||
-      gitInfo.uid !== uid ||
-      commonInfo.uid !== uid ||
-      signal?.aborted
-    ) {
-      return undefined;
-    }
-  }
+  if (!(await hasTrustedRepositoryOwnership(repo, layout, signal))) return undefined;
 
   if (verifiedStore) {
     const objectsKey = await readObjectStoreKey(layout.commonDir);
@@ -138,25 +120,7 @@ export async function readRepoObjectStoreSnapshot(
   const layout = await readGitLayout(repo, signal);
   if (!layout || signal?.aborted) return undefined;
 
-  if (typeof process.getuid === "function") {
-    const uid = process.getuid();
-    const [repoInfo, gitInfo, commonInfo] = await Promise.all([
-      stat(repo).catch(() => null),
-      stat(layout.gitDir).catch(() => null),
-      stat(layout.commonDir).catch(() => null),
-    ]);
-    if (
-      !repoInfo ||
-      !gitInfo ||
-      !commonInfo ||
-      repoInfo.uid !== uid ||
-      gitInfo.uid !== uid ||
-      commonInfo.uid !== uid ||
-      signal?.aborted
-    ) {
-      return undefined;
-    }
-  }
+  if (!(await hasTrustedRepositoryOwnership(repo, layout, signal))) return undefined;
   const objectsKey = await readObjectStoreKey(layout.commonDir);
   if (!objectsKey || signal?.aborted) return undefined;
   const looseExists = await hasLooseObject(layout.commonDir, oid);
@@ -182,6 +146,32 @@ async function readObjectStoreKey(commonDir: string): Promise<string | undefined
     ? `${packInfo.dev}:${packInfo.ino}:${packInfo.mtimeMs}:${packInfo.ctimeMs}`
     : "0";
   return `${info.dev}:${info.ino}:${info.ctimeMs}:${packTag}`;
+}
+
+async function hasTrustedRepositoryOwnership(
+  repo: string,
+  layout: GitLayout,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (typeof process.getuid !== "function") return true;
+  const uid = process.getuid();
+  const [repoInfo, dotGitInfo, gitInfo, commonInfo] = await Promise.all([
+    stat(repo).catch(() => null),
+    lstat(join(repo, ".git")).catch(() => null),
+    stat(layout.gitDir).catch(() => null),
+    stat(layout.commonDir).catch(() => null),
+  ]);
+  return (
+    !signal?.aborted &&
+    repoInfo !== null &&
+    dotGitInfo !== null &&
+    gitInfo !== null &&
+    commonInfo !== null &&
+    repoInfo.uid === uid &&
+    dotGitInfo.uid === uid &&
+    gitInfo.uid === uid &&
+    commonInfo.uid === uid
+  );
 }
 
 type GitLayout = { gitDir: string; commonDir: string };

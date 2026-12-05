@@ -464,10 +464,11 @@ describe("ProjectFileRules minute-pass stalls", () => {
     await expect
       .poll(() => scheduler.fileRules(healthy.id).length, { timeout: 10_000, interval: 25 })
       .toBe(1);
-    // No slow retry queued behind the held `directHung` read.
-    expect(hungCalls).toBe(2);
     releaseDirectHung?.();
     await directHung;
+    // Verify after `directHung` settles (and an event-loop turn) that no slow retry queued behind it.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(hungCalls).toBe(2);
     expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
     expect(scheduler.fileRules(hungTwo.id)).toHaveLength(0);
 
@@ -707,5 +708,131 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(secondSweepSignal).toBeDefined();
     expect(secondSweepSignal).not.toBe(oldSweepSignal);
     expect(secondSweepSignal?.aborted).toBe(false);
+  });
+
+  it("paces post-gate Git launches across head fallback, folder, and history when a slow retry competes with a sweep", async () => {
+    const retryRepo = await makeRepo(18, false);
+    const sweepRepo = await makeRepo(19, false);
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-compete-ws-")));
+    const db = freshDatabase();
+    cleanups.push(() => db.close());
+
+    const scheduler = new Scheduler({
+      store: new ScheduleStore(db),
+      notify: () => null,
+      broadcastEvent: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+    });
+
+    // Enable both rules so subsequent updates enter `approvedChange` (`rev-list` history work).
+    let retryCalls = 0;
+    let releaseRetry: (() => void) | undefined;
+    let onRetryHeld: (() => void) | undefined;
+    const retryHeld = new Promise<void>((resolve) => {
+      onRetryHeld = resolve;
+    });
+    const reader = new ProjectFileRules({
+      scheduler,
+      repositories: () => [retryRepo, sweepRepo],
+      projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
+      staggerTimeoutMs: 60,
+      head: async (repoDir, fetch, signal) => {
+        if (repoDir === retryRepo.path && retryCalls !== -1) {
+          retryCalls += 1;
+          if (retryCalls === 2) {
+            await new Promise<void>((resolve) => {
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          } else if (retryCalls === 3) {
+            onRetryHeld?.();
+            await new Promise<void>((resolve) => {
+              releaseRetry = resolve;
+            });
+          }
+        }
+        return (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
+      },
+      captainMerges: () => [],
+      notify: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+      zone: () => "UTC",
+    });
+    cleanups.push(() => {
+      releaseRetry?.();
+      gitProcess.setGitProcessLaunchObserver(undefined);
+      reader.stop();
+    });
+
+    retryCalls = -1;
+    await reader.read(retryRepo.id, { fetch: false });
+    await reader.read(sweepRepo.id, { fetch: false });
+    for (const rule of scheduler.fileRules()) {
+      scheduler.update(rule.id, {}, { enable: true });
+    }
+    retryCalls = 1;
+
+    // Commit updates on both repos (forcing `ls-tree`, `cat-file`, `rev-list`) and remove a
+    // loose object or rely on uncached commit so `head` fallback also runs if needed.
+    retryRepo.sha = await commitRule(retryRepo.path, 18, 60, "Retry update.");
+    await git(retryRepo.path, ["push", "-q", "origin", "main"]);
+    sweepRepo.sha = await commitRule(sweepRepo.path, 19, 60, "Sweep update.");
+    await git(sweepRepo.path, ["push", "-q", "origin", "main"]);
+
+    const launches: Array<{ cmd: string; at: number }> = [];
+    gitProcess.setGitProcessLaunchObserver((args, timestampMs) => {
+      launches.push({
+        cmd:
+          args.find((a) => !a.startsWith("-") && a !== retryRepo.path && a !== sweepRepo.path) ??
+          args[0] ??
+          "",
+        at: timestampMs,
+      });
+    });
+
+    reader.tick();
+    await retryHeld;
+    // Release the held retry right as `sweepRepo` is running folder/history work so both compete at the gate.
+    releaseRetry?.();
+    await expect
+      .poll(() => scheduler.fileRules(retryRepo.id)[0]?.source?.commit, {
+        timeout: 10_000,
+        interval: 25,
+      })
+      .toBeDefined();
+    await expect
+      .poll(
+        () => {
+          const rule = scheduler.fileRules(retryRepo.id)[0];
+          return rule ? reader.pending(rule)?.commit : undefined;
+        },
+        {
+          timeout: 10_000,
+          interval: 25,
+        },
+      )
+      .toBe(retryRepo.sha);
+    await expect
+      .poll(
+        () => {
+          const rule = scheduler.fileRules(sweepRepo.id)[0];
+          return rule ? reader.pending(rule)?.commit : undefined;
+        },
+        {
+          timeout: 10_000,
+          interval: 25,
+        },
+      )
+      .toBe(sweepRepo.sha);
+
+    gitProcess.setGitProcessLaunchObserver(undefined);
+    expect(launches.some((l) => l.cmd === "ls-tree")).toBe(true);
+    expect(launches.some((l) => l.cmd === "cat-file")).toBe(true);
+    expect(launches.some((l) => l.cmd === "rev-list")).toBe(true);
+    for (let i = 1; i < launches.length; i += 1) {
+      const current = launches[i];
+      const previous = launches[i - 1];
+      if (!current || !previous) throw new Error("Expected launch timestamps");
+      expect(current.at - previous.at).toBeGreaterThanOrEqual(40);
+    }
   });
 });

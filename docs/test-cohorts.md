@@ -371,7 +371,7 @@ A file whose slowest test fits the 5 s default under the rule carries none.
 | `tests/mockClaudeClient.test.ts` | the e2e Claude stub and a recording client, a shell | 5 s default |
 | `src/core/personal/sequencesSkill.test.ts` | real git, at the run's own priority | 5 s default |
 | `src/core/personal/liveWorkspace.test.ts` | real git, at the run's own priority | 5 s default |
-| `src/core/workspace/asyncGitRefs.git.test.ts` | real git for `dispatchBase({ fetch: false })` fast-path parity, reftable, and invalid-ref fallback checks | 30 s default |
+| `src/core/workspace/asyncGitRefs.git.test.ts` | real git for `dispatchBase({ fetch: false })` fast-path parity, reftable (`--ref-format=reftable` probed on the fixture's git; required on `INFINITARY_PERF_BUDGETS=1` Windows proof), and invalid-ref fallback checks | 30 s default |
 | `src/core/workspace/git.test.ts` | the app's own git and a stand-in, its launcher built with the C compiler, a shell | 5 s default |
 | `src/main/host/linuxSecretCustody.thread.test.ts` | actual native worker identity through libc, with no credential-store access | 5 s default |
 | `src/core/utilityQos.test.ts` | taskpolicy children | 5 s default |

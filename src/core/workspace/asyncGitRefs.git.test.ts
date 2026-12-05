@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -53,13 +52,15 @@ async function initRemoteAndClone(branch = "main") {
   return { origin, clone, sha };
 }
 
-const gitSupportsReftable = (() => {
+async function probeReftableSupport(): Promise<boolean> {
+  const probe = scratchDir("infinitary-reftable-probe-");
   try {
-    return execFileSync("git", ["init", "-h"], { encoding: "utf8" }).includes("--ref-format");
+    await git(probe, ["init", "-q", "--bare", "--ref-format=reftable"]);
+    return true;
   } catch {
     return false;
   }
-})();
+}
 
 describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
   it("resolves origin/HEAD, chained symrefs, loose refs, and packed-refs with zero git spawns on steady-state reads", async () => {
@@ -397,7 +398,12 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     bigConfigSpy.mockRestore();
   });
 
-  it.runIf(gitSupportsReftable)("defers real reftable repositories to git", async () => {
+  it("defers real reftable repositories to git", async () => {
+    const supported = await probeReftableSupport();
+    if (!supported) {
+      expect(process.env.INFINITARY_PERF_BUDGETS).not.toBe("1");
+      return;
+    }
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-rt-app-")));
     const reftableOrigin = scratchDir("infinitary-fast-refs-reftable-origin-");
     const reftableClone = scratchDir("infinitary-fast-refs-reftable-clone-");
