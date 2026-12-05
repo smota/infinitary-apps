@@ -62,6 +62,8 @@ export type ProjectFileRulesOptions = {
   now: () => number;
   /** The zone a daily or weekly rule without one takes: this computer's. */
   zone: () => string;
+  /** Per-repository background timeout in `tick()` stagger drain; defaults to 5,000 ms. */
+  staggerTimeoutMs?: number;
 };
 
 /** A rule's file change waiting for the captain's Apply: its new text, or its removal. */
@@ -92,7 +94,7 @@ type Reading = {
   fetchedAt?: number;
   running?: Promise<void>;
   /** The read after the running one, shared by its askers; it fetches when any asker wanted it. */
-  again?: { fetch: boolean; done: Promise<void> };
+  again?: { fetch: boolean; signal?: AbortSignal; done: Promise<void> };
   pending: Map<string, PendingFileRule>;
   settingsPending?: PendingFileSettings;
   faults?: RepositoryFaults;
@@ -162,7 +164,8 @@ export class ProjectFileRules {
         // Abort and settle timed-out background work before advancing so slow
         // checkouts cannot resume and overlap with later repositories.
         const controller = new AbortController();
-        const stepTimeout = setTimeout(() => controller.abort(), STAGGER_STEP_TIMEOUT_MS);
+        const timeoutMs = this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS;
+        const stepTimeout = setTimeout(() => controller.abort(), timeoutMs);
         try {
           await this.read(repoId, { fetch: false, signal: controller.signal });
         } finally {
@@ -264,13 +267,15 @@ export class ProjectFileRules {
     if (reading.running) {
       if (reading.again) {
         reading.again.fetch ||= ask.fetch;
+        if (!ask.signal) reading.again.signal = undefined;
         return reading.again.done;
       }
-      const again: { fetch: boolean; done: Promise<void> } = {
+      const again: { fetch: boolean; signal?: AbortSignal; done: Promise<void> } = {
         fetch: ask.fetch,
+        signal: ask.signal,
         done: reading.running.then(() => {
           reading.again = undefined;
-          return this.read(repoId, { fetch: again.fetch });
+          return this.read(repoId, { fetch: again.fetch, signal: again.signal });
         }),
       };
       reading.again = again;
@@ -312,12 +317,12 @@ export class ProjectFileRules {
       this.followProject(repoId);
       return;
     }
-    const folder = parseProjectFolder(await readProjectFolder(repo.path, head), {
+    const folder = parseProjectFolder(await readProjectFolder(repo.path, head, signal), {
       zone: this.options.zone(),
     });
     // A repository taken off the app while git answered keeps no rules;
     // the tick that saw it go retired them.
-    if (!this.options.repositories().some((each) => each.id === repoId)) return;
+    if (signal?.aborted || !this.options.repositories().some((each) => each.id === repoId)) return;
     const project = this.options.projectOf(repoId);
     // Each rule is looked up again just before its decision: the captain
     // may turn a draft on while an earlier rule's history is read.
@@ -330,7 +335,7 @@ export class ProjectFileRules {
     const pending = new Map<string, PendingFileRule>();
     let landed: Promise<Set<string>> | undefined;
     const approved = () => {
-      landed ??= this.approvedCommits(repo.path, repoId);
+      landed ??= this.approvedCommits(repo.path, repoId, signal);
       return landed;
     };
     for (const [key, entry] of folder.rules) {
@@ -355,7 +360,14 @@ export class ProjectFileRules {
           if (record.source?.commit !== head || !sameText(record, rule))
             this.options.scheduler.applyFileRule(record.id, rule, head);
         } else if (
-          await this.approvedChange(repo.path, record.source?.commit, head, rule.paths, approved)
+          await this.approvedChange(
+            repo.path,
+            record.source?.commit,
+            head,
+            rule.paths,
+            approved,
+            signal,
+          )
         ) {
           this.options.scheduler.applyFileRule(record.id, rule, head, { captain: true });
         } else {
@@ -370,18 +382,28 @@ export class ProjectFileRules {
       if (!record || folder.rules.has(key)) continue;
       if (record.state === "draft") this.options.scheduler.retireFileRule(record.id);
       else if (
-        await this.approvedChange(repo.path, record.source?.commit, head, rulePaths(key), approved)
+        await this.approvedChange(
+          repo.path,
+          record.source?.commit,
+          head,
+          rulePaths(key),
+          approved,
+          signal,
+        )
       )
         this.options.scheduler.retireFileRule(record.id);
       else pending.set(key, { commit: head, removed: true });
     }
-    reading.settingsPending = await this.settingsAt(
+    const settingsPending = await this.settingsAt(
       repoId,
       repo.path,
       head,
       folder.settings,
       approved,
+      signal,
     );
+    if (signal?.aborted) return;
+    reading.settingsPending = settingsPending;
     reading.head = head;
     reading.pending = pending;
     reading.faults = { repoId, commit: head, faults };
@@ -434,6 +456,7 @@ export class ProjectFileRules {
     head: string,
     settings: ProjectFileSettings | undefined,
     approved: () => Promise<Set<string>>,
+    signal?: AbortSignal,
   ): Promise<PendingFileSettings | undefined> {
     const store = this.options.settings;
     if (!store) return undefined;
@@ -441,16 +464,24 @@ export class ProjectFileRules {
     const applied = store.applied(repoId);
     if (!settings) pending = undefined;
     else if (!applied) {
-      if (settingKeysOf(settings).length === 0) store.apply(repoId, head, settings);
-      else pending = { commit: head, settings };
+      if (settingKeysOf(settings).length === 0) {
+        if (!signal?.aborted) store.apply(repoId, head, settings);
+      } else pending = { commit: head, settings };
     } else if (sameSettings(applied.settings, settings)) {
-      if (applied.commit !== head) store.apply(repoId, head, settings);
+      if (applied.commit !== head && !signal?.aborted) store.apply(repoId, head, settings);
     } else if (
-      await this.approvedChange(repoDir, applied.commit, head, [PROJECT_SETTINGS_PATH], approved)
-    )
-      store.apply(repoId, head, settings);
-    else pending = { commit: head, settings };
-    store.wait(repoId, pending);
+      await this.approvedChange(
+        repoDir,
+        applied.commit,
+        head,
+        [PROJECT_SETTINGS_PATH],
+        approved,
+        signal,
+      )
+    ) {
+      if (!signal?.aborted) store.apply(repoId, head, settings);
+    } else pending = { commit: head, settings };
+    if (!signal?.aborted) store.wait(repoId, pending);
     return pending;
   }
 
@@ -471,21 +502,27 @@ export class ProjectFileRules {
     head: string,
     paths: readonly string[],
     approved: () => Promise<Set<string>>,
+    signal?: AbortSignal,
   ): Promise<boolean> {
-    if (!from) return false;
-    const touching = await commitsTouching(repoDir, from, head, paths);
+    if (!from || signal?.aborted) return false;
+    const touching = await commitsTouching(repoDir, from, head, paths, signal);
     if (!touching) return false;
     if (touching.length === 0) return true;
     const set = await approved();
     return touching.every((commit) => set.has(commit));
   }
 
-  private async approvedCommits(repoDir: string, repoId: string): Promise<Set<string>> {
+  private async approvedCommits(
+    repoDir: string,
+    repoId: string,
+    signal?: AbortSignal,
+  ): Promise<Set<string>> {
     const set = new Set<string>();
     for (const sha of this.options.captainMerges(repoId)) {
+      if (signal?.aborted) throw signal.reason;
       let landed = this.landed.get(sha);
       if (!landed) {
-        const read = await commitsLanded(repoDir, sha);
+        const read = await commitsLanded(repoDir, sha, signal);
         if (!read) continue;
         landed = read;
         this.landed.set(sha, landed);

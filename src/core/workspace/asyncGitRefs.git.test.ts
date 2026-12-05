@@ -3,7 +3,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scratchDir } from "../../../tests/helpers/scratchDirs";
 import { appPathsFor } from "../paths";
-import { MAX_PACKED_REFS_BYTES, tryResolveDispatchBaseFast } from "./asyncGitRefs";
+import {
+  MAX_PACKED_REFS_BYTES,
+  readRepoObjectStoreKey,
+  tryResolveDispatchBaseFast,
+} from "./asyncGitRefs";
 import { git } from "./git";
 import * as gitProcess from "./gitProcess";
 import { WorkspaceService } from "./workspaceService";
@@ -86,7 +90,13 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     await workspace.dispatchBase(secondClone, "origin", { fetch: false });
     expect(spawnSpy).toHaveBeenCalled();
 
-    // Object-store invalidation: adding or changing objects/info/alternates re-verifies via Git.
+    // Object-store invalidation: repacking objects/pack re-verifies via Git.
+    await git(secondClone, ["repack", "-adq"]);
+    spawnSpy.mockClear();
+    await workspace.dispatchBase(secondClone, "origin", { fetch: false });
+    expect(spawnSpy).toHaveBeenCalled();
+
+    // Repositories with objects/info/alternates defer to Git.
     mkdirSync(join(secondClone, ".git", "objects", "info"), { recursive: true });
     writeFileSync(join(secondClone, ".git", "objects", "info", "alternates"), "");
     spawnSpy.mockClear();
@@ -193,9 +203,9 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     });
     expect(spawnSpy).toHaveBeenCalled();
 
-    const headTagRepo = scratchDir("infinitary-fast-refs-headtag-");
-    await git(headTagRepo, ["init", "-q", "-b", "dev"]);
-    const devSha = await commitFile(headTagRepo, "d.txt", "d\n", "dev");
+    const { clone: headTagRepo, sha: devSha } = await initRemoteAndClone("dev");
+    await git(headTagRepo, ["remote", "set-head", "origin", "--delete"]);
+    await git(headTagRepo, ["update-ref", "-d", "refs/remotes/origin/dev"]);
     await git(headTagRepo, ["tag", "dev", devSha]);
     await workspace.dispatchBase(headTagRepo, "origin", { fetch: false });
     spawnSpy.mockClear();
@@ -246,27 +256,33 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Invalid symbolic ref target (path traversal) defers to git without reading outside .git
+    // Invalid symbolic ref targets (traversal, dot-prefixed, intermediate .lock) defer to git
     const { clone: badTarget, sha: badTargetSha } = await initRemoteAndClone("main");
-    writeFileSync(
-      join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
-      "ref: ../../HEAD\n",
-    );
-    expect(
-      await tryResolveDispatchBaseFast(badTarget, "origin", {
-        objectsKey: "ignored",
-        oids: new Set([badTargetSha]),
-      }),
-    ).toBeUndefined();
+    const badTargetKey = await readRepoObjectStoreKey(badTarget);
+    if (!badTargetKey) throw new Error("Expected object store key");
+    for (const invalidTarget of ["../../HEAD", "refs/heads/.hidden", "refs/heads/foo.lock/bar"]) {
+      writeFileSync(
+        join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
+        `ref: ${invalidTarget}\n`,
+      );
+      expect(
+        await tryResolveDispatchBaseFast(badTarget, "origin", {
+          objectsKey: badTargetKey,
+          oids: new Set([badTargetSha]),
+        }),
+      ).toBeUndefined();
+    }
 
     // Corrupt/invalid loose ref must not fall back to stale packed-refs
     const { clone: stalePack, sha: staleSha } = await initRemoteAndClone("main");
     await git(stalePack, ["pack-refs", "--all"]);
+    const staleKey = await readRepoObjectStoreKey(stalePack);
+    if (!staleKey) throw new Error("Expected object store key");
     mkdirSync(join(stalePack, ".git", "refs", "heads"), { recursive: true });
     writeFileSync(join(stalePack, ".git", "refs", "heads", "main"), "not-a-valid-sha\n");
     expect(
       await tryResolveDispatchBaseFast(stalePack, "origin", {
-        objectsKey: "ignored",
+        objectsKey: staleKey,
         oids: new Set([staleSha]),
       }),
     ).toBeUndefined();

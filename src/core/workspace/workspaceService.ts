@@ -835,10 +835,13 @@ export class WorkspaceService {
     fetchFirst: boolean,
     signal?: AbortSignal,
   ): Promise<DispatchBase> {
-    const remotes = await git(repo, ["remote"], { signal }).catch(() => "");
+    const remotes = await git(repo, ["remote"], { signal }).catch((error) => {
+      if (signal?.aborted) throw error;
+      return "";
+    });
     if (!remotes.split("\n").some((remote) => remote.trim() === remoteName)) {
-      const name = await defaultBranchName(repo);
-      const sha = await resolveCommit(repo, `refs/heads/${name}`);
+      const name = await defaultBranchName(repo, signal);
+      const sha = await resolveCommit(repo, `refs/heads/${name}`, signal);
       if (sha) return { sha, ref: name, fetch: "none" };
       return {
         sha: await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], { signal }),
@@ -846,8 +849,11 @@ export class WorkspaceService {
         fetch: "none",
       };
     }
-    const origin = await git(repo, ["remote", "get-url", remoteName]).catch(() => "");
-    const name = await defaultBranchName(repo);
+    const origin = await git(repo, ["remote", "get-url", remoteName], { signal }).catch((error) => {
+      if (signal?.aborted) throw error;
+      return "";
+    });
+    const name = await defaultBranchName(repo, signal);
     let fetch: DispatchBase["fetch"] = fetchFirst ? "fetched" : "none";
     let fetchError: string | undefined;
     try {
@@ -858,13 +864,16 @@ export class WorkspaceService {
       fetch = "failed";
       fetchError = gitFailure(caught);
     }
-    const local = await resolveCommit(repo, `refs/heads/${name}`);
-    const remote = await resolveCommit(repo, `refs/remotes/${remoteName}/${name}`);
+    const local = await resolveCommit(repo, `refs/heads/${name}`, signal);
+    const remote = await resolveCommit(repo, `refs/remotes/${remoteName}/${name}`, signal);
     const failure = fetchError ? { fetchError } : {};
     // The local branch wins only when it is strictly ahead of origin's.
-    const pushOrigin = await git(repo, ["config", "--get", `remote.${remoteName}.pushurl`]).catch(
-      () => "",
-    );
+    const pushOrigin = await git(repo, ["config", "--get", `remote.${remoteName}.pushurl`], {
+      signal,
+    }).catch((error) => {
+      if (signal?.aborted) throw error;
+      return "";
+    });
     const where = forgeOf(origin, this.options.knownHosts?.() ?? []);
     const samePush =
       !pushOrigin ||
@@ -884,12 +893,12 @@ export class WorkspaceService {
       local !== null &&
       remote !== null &&
       local !== remote &&
-      (await isAncestor(repo, remote, local));
+      (await isAncestor(repo, remote, local, signal));
     if (remote && !localAhead)
       return { sha: remote, ref: `${remoteName}/${name}`, fetch, ...failure };
     if (local) return { sha: local, ref: name, fetch, ...failure };
     return {
-      sha: await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"]),
+      sha: await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], { signal }),
       ref: "HEAD",
       fetch,
       ...failure,

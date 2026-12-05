@@ -21,15 +21,17 @@ import { git } from "../workspace/git";
 export async function readProjectFolder(
   repoDir: string,
   commit: string,
+  signal?: AbortSignal,
 ): Promise<Map<string, ProjectFileBlob>> {
   const listing = await git(
     repoDir,
     ["ls-tree", "-r", "-z", "--long", commit, "--", `${PROJECT_FOLDER}/`],
-    { trim: false },
+    { trim: false, signal },
   );
   const files = new Map<string, ProjectFileBlob>();
   for (const entry of listing.split("\0")) {
     if (!entry) continue;
+    if (signal?.aborted) throw signal.reason;
     // `<mode> <type> <object> <size>\t<path>`; a submodule's size is `-`.
     const tab = entry.indexOf("\t");
     const [, type, object, size] = entry.slice(0, tab).trim().split(/\s+/);
@@ -42,7 +44,7 @@ export async function readProjectFolder(
       files.set(path, { tooLarge: true });
       continue;
     }
-    const text = await git(repoDir, ["cat-file", "blob", object], { trim: false });
+    const text = await git(repoDir, ["cat-file", "blob", object], { trim: false, signal });
     // A NUL or a byte that is not UTF-8 (read back as U+FFFD) is no text file.
     files.set(path, text.includes("\0") || text.includes("�") ? { notText: true } : { text });
   }
@@ -59,14 +61,18 @@ export async function commitsTouching(
   from: string,
   to: string,
   paths: readonly string[],
+  signal?: AbortSignal,
 ): Promise<string[] | undefined> {
   if (from === to) return [];
-  const ancestor = await git(repoDir, ["merge-base", "--is-ancestor", from, to]).then(
+  const ancestor = await git(repoDir, ["merge-base", "--is-ancestor", from, to], { signal }).then(
     () => true,
-    () => false,
+    (error) => {
+      if (signal?.aborted) throw error;
+      return false;
+    },
   );
   if (!ancestor) return undefined;
-  const out = await git(repoDir, ["rev-list", `${from}..${to}`, "--", ...paths]);
+  const out = await git(repoDir, ["rev-list", `${from}..${to}`, "--", ...paths], { signal });
   return out.split("\n").filter(Boolean);
 }
 
@@ -75,12 +81,24 @@ export async function commitsTouching(
  * a merge commit's whole second side, or the one commit a squash or a batch
  * landed. Undefined when the commit is not in this clone.
  */
-export async function commitsLanded(repoDir: string, sha: string): Promise<string[] | undefined> {
-  const parents = await git(repoDir, ["rev-list", "--parents", "-n", "1", sha]).catch(() => "");
+export async function commitsLanded(
+  repoDir: string,
+  sha: string,
+  signal?: AbortSignal,
+): Promise<string[] | undefined> {
+  const parents = await git(repoDir, ["rev-list", "--parents", "-n", "1", sha], { signal }).catch(
+    (error) => {
+      if (signal?.aborted) throw error;
+      return "";
+    },
+  );
   const [self, first, ...rest] = parents.split(/\s+/).filter(Boolean);
   if (!self) return undefined;
   if (!first || rest.length === 0) return [self];
-  const out = await git(repoDir, ["rev-list", `${first}..${self}`]).catch(() => "");
+  const out = await git(repoDir, ["rev-list", `${first}..${self}`], { signal }).catch((error) => {
+    if (signal?.aborted) throw error;
+    return "";
+  });
   return out.split("\n").filter(Boolean);
 }
 

@@ -136,37 +136,45 @@ export function normalizeChangeDiff(diff: string): string {
  * knows it, else `main` or `master` where either exists, else whatever the
  * repository has checked out.
  */
-export async function defaultBranchName(repo: string): Promise<string> {
+export async function defaultBranchName(repo: string, signal?: AbortSignal): Promise<string> {
   try {
-    const head = await git(repo, [
-      "symbolic-ref",
-      "--quiet",
-      "--short",
-      "refs/remotes/origin/HEAD",
-    ]);
+    const head = await git(
+      repo,
+      ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+      { signal },
+    );
     if (head.startsWith("origin/")) return head.slice("origin/".length);
   } catch {
+    if (signal?.aborted) throw signal.reason;
     // origin/HEAD is only set by a clone; many repositories never have it.
   }
   for (const name of ["main", "master"]) {
     if (
-      (await resolveCommit(repo, `refs/remotes/origin/${name}`)) ||
-      (await resolveCommit(repo, `refs/heads/${name}`))
+      (await resolveCommit(repo, `refs/remotes/origin/${name}`, signal)) ||
+      (await resolveCommit(repo, `refs/heads/${name}`, signal))
     ) {
       return name;
     }
   }
   try {
-    return await git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    return await git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"], { signal });
   } catch {
+    if (signal?.aborted) throw signal.reason;
     return "main";
   }
 }
 
-export async function resolveCommit(repo: string, ref: string): Promise<string | null> {
+export async function resolveCommit(
+  repo: string,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
   try {
-    return (await git(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])) || null;
+    return (
+      (await git(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { signal })) || null
+    );
   } catch {
+    if (signal?.aborted) throw signal.reason;
     return null;
   }
 }
@@ -175,11 +183,13 @@ export async function isAncestor(
   repo: string,
   ancestor: string,
   descendant: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   try {
-    await git(repo, ["merge-base", "--is-ancestor", ancestor, descendant]);
+    await git(repo, ["merge-base", "--is-ancestor", ancestor, descendant], { signal });
     return true;
   } catch {
+    if (signal?.aborted) throw signal.reason;
     return false;
   }
 }
