@@ -198,6 +198,16 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
 
   it("preserves native git parity on divergence, local-ahead, local-only, detached HEAD, and ambiguous branch names", async () => {
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-app-")));
+    const workerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      workerLaunches.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+    const backgroundDispatchBase = (repoPath: string) =>
+      gitProcess.withBackgroundGitGate(
+        async () => {},
+        () => workspace.dispatchBase(repoPath, "origin", { fetch: false }),
+      );
 
     // True divergence: origin advances on writer, clone commits locally -> origin/main wins.
     const { origin, clone } = await initRemoteAndClone("main");
@@ -207,21 +217,31 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     await git(writer, ["push", "-q", "origin", "main"]);
     await git(clone, ["fetch", "-q", "origin"]);
     await commitFile(clone, "local.txt", "local\n", "local diverge");
-    expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
+    workerLaunches.length = 0;
+    expect(await backgroundDispatchBase(clone)).toEqual({
       sha: remoteSha,
       ref: "origin/main",
       fetch: "none",
     });
+    if (process.platform === "win32") {
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
 
     // Local-only repository (no origin remote)
     const localOnly = scratchDir("infinitary-fast-refs-local-");
     await git(localOnly, ["init", "-q", "-b", "main"]);
     const localSha = await commitFile(localOnly, "a.txt", "1\n", "local init");
-    expect(await workspace.dispatchBase(localOnly, "origin", { fetch: false })).toEqual({
+    workerLaunches.length = 0;
+    expect(await backgroundDispatchBase(localOnly)).toEqual({
       sha: localSha,
       ref: "main",
       fetch: "none",
     });
+    if (process.platform === "win32") {
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
 
     // Detached HEAD without main/master
     const detached = scratchDir("infinitary-fast-refs-detached-");
@@ -229,11 +249,16 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     const detachedSha = await commitFile(detached, "t.txt", "t\n", "topic");
     await git(detached, ["checkout", "-q", "--detach"]);
     await git(detached, ["branch", "-D", "topic"]);
-    expect(await workspace.dispatchBase(detached, "origin", { fetch: false })).toEqual({
+    workerLaunches.length = 0;
+    expect(await backgroundDispatchBase(detached)).toEqual({
       sha: detachedSha,
       ref: "HEAD",
       fetch: "none",
     });
+    if (process.platform === "win32") {
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((entry) => entry.inWorker === true)).toBe(true);
+    }
 
     // Ambiguous branch/tag names: refs/heads/origin/trunk and refs/tags/origin/trunk
     const { clone: ambiguous, sha: ambSha } = await initRemoteAndClone("trunk");

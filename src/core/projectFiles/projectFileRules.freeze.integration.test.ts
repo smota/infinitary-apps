@@ -4,6 +4,7 @@ import { type FreezeLine, FreezeRecorder } from "@core/freeze/freezeRecorder";
 import { armWatchdog } from "@core/freeze/watchdog";
 import { Scheduler } from "@core/orchestrator/scheduler";
 import { appPathsFor } from "@core/paths";
+import { readWindowsTable } from "@core/placed/windowsProcesses";
 import { ScheduleStore } from "@core/storage/scheduleStore";
 import { git } from "@core/workspace/git";
 import * as gitProcess from "@core/workspace/gitProcess";
@@ -413,6 +414,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
       now: () => Date.parse("2026-12-05T10:00:00Z"),
     });
 
+    const appliedSettings = new Map<
+      string,
+      { commit: string; settings: Record<string, unknown> }
+    >();
+    const pendingSettings = new Map<string, unknown>();
+    let seedPhase = true;
     let releaseHung: (() => void) | undefined;
     let releaseDirectHung: (() => void) | undefined;
     let releaseHungTwoRetry: (() => void) | undefined;
@@ -433,7 +440,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 60,
       head: async (repoDir, fetch, signal) => {
-        if (repoDir === hung.path) {
+        if (!seedPhase && repoDir === hung.path) {
           hungCalls += 1;
           if (hungCalls === 1) {
             onHungFirstCallStarted?.();
@@ -448,7 +455,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
               releaseDirectHung = resolve;
             });
           }
-        } else if (repoDir === hungTwo.path) {
+        } else if (!seedPhase && repoDir === hungTwo.path) {
           hungTwoCalls += 1;
           if (hungTwoCalls === 1) {
             await new Promise<void>((resolve) => {
@@ -460,7 +467,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
               releaseHungTwoRetry = resolve;
             });
           }
-        } else if (repoDir === slowTwo.path) {
+        } else if (!seedPhase && repoDir === slowTwo.path) {
           slowTwoCalls += 1;
           if (slowTwoCalls === 1) {
             await new Promise<void>((resolve) => {
@@ -474,6 +481,17 @@ describe("ProjectFileRules minute-pass stalls", () => {
       notify: () => {},
       now: () => Date.parse("2026-12-05T10:00:00Z"),
       zone: () => "UTC",
+      settings: {
+        applied: (repoId) => appliedSettings.get(repoId) as never,
+        apply: (repoId, commit, settings) => {
+          appliedSettings.set(repoId, { commit, settings: settings as never });
+          pendingSettings.delete(repoId);
+        },
+        wait: (repoId, pending) => {
+          if (pending) pendingSettings.set(repoId, pending);
+          else pendingSettings.delete(repoId);
+        },
+      },
     });
     cleanups.push(() => {
       releaseHung?.();
@@ -481,6 +499,30 @@ describe("ProjectFileRules minute-pass stalls", () => {
       releaseHungTwoRetry?.();
       reader.stop();
     });
+
+    // Seed `hungTwo` with an enabled rule and applied settings, then push updates to both
+    // so both Apply entry points (`apply()` and `applySettings()`) can be verified after `stop()`.
+    writeFileSync(
+      join(hungTwo.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Initial hungTwo scope." }),
+    );
+    const initialHungTwoSha = await commitRule(hungTwo.path, 14, 60, "Initial hungTwo.");
+    await git(hungTwo.path, ["push", "-q", "origin", "main"]);
+    hungTwo.sha = initialHungTwoSha;
+    await reader.read(hungTwo.id, { fetch: false });
+    await reader.applySettings(hungTwo.id, initialHungTwoSha);
+    const hungTwoRule = scheduler.fileRules(hungTwo.id)[0];
+    if (!hungTwoRule) throw new Error("Expected initial hungTwo rule");
+    scheduler.update(hungTwoRule.id, {}, { enable: true });
+
+    writeFileSync(
+      join(hungTwo.path, ".infinitary", "settings.json"),
+      JSON.stringify({ scope: "Updated hungTwo scope." }),
+    );
+    const updatedHungTwoSha = await commitRule(hungTwo.path, 14, 60, "Updated hungTwo.");
+    await git(hungTwo.path, ["push", "-q", "origin", "main"]);
+    hungTwo.sha = updatedHungTwoSha;
+    seedPhase = false;
 
     reader.tick();
     await hungFirstCallStarted;
@@ -502,7 +544,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(hungCalls).toBe(2);
     expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
-    expect(scheduler.fileRules(hungTwo.id)).toHaveLength(0);
+    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(initialHungTwoSha);
 
     // Push a new commit to `healthy` and tick while `hungTwo`'s slow retry is still held.
     const updatedHealthySha = await commitRule(healthy.path, 11, 60, "Fresh healthy prompt.");
@@ -516,10 +558,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
       })
       .toBe(updatedHealthySha);
     // Stopping while `hungTwo`'s slow retry is held in uncancellable metadata must release its slot
-    // so a subsequent direct read completes without waiting for `releaseHungTwoRetry`.
+    // so both rule Apply and settings Apply complete without waiting for `releaseHungTwoRetry`.
     reader.stop();
-    await reader.read(hungTwo.id, { fetch: false });
-    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(hungTwo.sha);
+    await expect(reader.apply(hungTwoRule, updatedHungTwoSha)).resolves.toBe("applied");
+    await reader.applySettings(hungTwo.id, updatedHungTwoSha);
+    expect(scheduler.fileRules(hungTwo.id)[0]?.source?.commit).toBe(updatedHungTwoSha);
+    expect(appliedSettings.get(hungTwo.id)?.commit).toBe(updatedHungTwoSha);
     releaseHungTwoRetry?.();
   });
 
@@ -1125,7 +1169,14 @@ describe("ProjectFileRules minute-pass stalls", () => {
           return false;
         }
       };
+      let victimReaped = false;
       cleanups.push(() => {
+        if (victimReaped) return;
+        const owned =
+          process.platform === "win32"
+            ? readWindowsTable()?.some((row) => row.pid === victimPid && row.parent === process.pid)
+            : true;
+        if (!owned) return;
         try {
           process.kill(victimPid);
         } catch {
@@ -1145,12 +1196,14 @@ describe("ProjectFileRules minute-pass stalls", () => {
       await termination;
       await victimRejection;
       await expect.poll(() => isPidAlive(victimPid), { timeout: 5_000, interval: 20 }).toBe(false);
+      victimReaped = true;
       expect((await replacement).trim()).toBe(repo.sha);
     },
   );
 
   it("preserves prior approval and settings state across minute sweeps when history fails with GitWorkerFailureError", async () => {
     const repo = await makeRepo(21, false);
+    const sentinel = await makeRepo(22, false);
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-wfail-ws-")));
     const db = freshDatabase();
     cleanups.push(() => db.close());
@@ -1164,12 +1217,18 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
     const appliedSettings = new Map<string, { commit: string; settings: unknown }>();
     const pendingSettings = new Map<string, unknown>();
+    let sentinelHeads = 0;
     const reader = new ProjectFileRules({
       scheduler,
-      repositories: () => [repo],
+      repositories: () => [repo, sentinel],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
-      head: async (repoDir, fetch, signal) =>
-        (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha,
+      head: async (repoDir, fetch, signal) => {
+        const sha = (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
+        if (repoDir === sentinel.path) {
+          sentinelHeads += 1;
+        }
+        return sha;
+      },
       captainMerges: () => [],
       notify: () => {},
       now: () => Date.parse("2026-12-05T10:00:00Z"),
@@ -1211,39 +1270,65 @@ describe("ProjectFileRules minute-pass stalls", () => {
     repo.sha = nextSha;
 
     const realRunGit = gitProcess.runGitProcess;
-    let failRevList = true;
+    let failMode: "rule" | "settings" | "none" = "rule";
     const spy = vi
       .spyOn(gitProcess, "runGitProcess")
       .mockImplementation(async (file, args, options) => {
-        if (failRevList && args.includes("rev-list")) {
-          failRevList = false;
-          throw new gitProcess.GitWorkerFailureError("simulated worker interruption");
+        if (
+          failMode === "rule" &&
+          args.includes("rev-list") &&
+          args.some((arg) => arg.includes("check.json") || arg.includes("rules"))
+        ) {
+          failMode = "none";
+          throw new gitProcess.GitWorkerFailureError("simulated rule history worker interruption");
+        }
+        if (
+          failMode === "settings" &&
+          args.includes("rev-list") &&
+          args.some((arg) => arg.includes("settings.json"))
+        ) {
+          failMode = "none";
+          throw new gitProcess.GitWorkerFailureError(
+            "simulated settings history worker interruption",
+          );
         }
         return realRunGit(file, args, options);
       });
 
-    // Interrupted minute sweep must keep prior commit and settings, record no invalid fault, and retry nextSha on the next sweep.
-    let firstSweepDone = false;
-    const originalHeadCount = { count: 0 };
+    // 1. Interrupt rule history on a minute sweep; wait until the sweep advances to `sentinel`
+    // (proving `repo`'s sweep settled completely) and verify prior rule/settings state survives.
+    const beforeRuleSweep = sentinelHeads;
     reader.tick();
     await expect
-      .poll(
-        () => {
-          if (!failRevList) firstSweepDone = true;
-          return firstSweepDone;
-        },
-        { timeout: 10_000, interval: 25 },
-      )
+      .poll(() => sentinelHeads > beforeRuleSweep && failMode === "none", {
+        timeout: 10_000,
+        interval: 25,
+      })
       .toBe(true);
-    // Allow the interrupted sweep's catch handler to settle before checking state.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    void originalHeadCount;
     expect(reader.faults()).toEqual([]);
     expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
     expect(reader.pending(checkRule)).toBeUndefined();
     expect(pendingSettings.size).toBe(0);
     expect(appliedSettings.get(repo.id)?.commit).toBe(initialSha);
 
+    // 2. Interrupt settings history on the next minute sweep; wait for sweep completion again
+    // and verify neither rule nor settings state was lost or stamped read.
+    failMode = "settings";
+    const beforeSettingsSweep = sentinelHeads;
+    reader.tick();
+    await expect
+      .poll(() => sentinelHeads > beforeSettingsSweep && failMode === "none", {
+        timeout: 10_000,
+        interval: 25,
+      })
+      .toBe(true);
+    expect(reader.faults()).toEqual([]);
+    expect(scheduler.fileRules(repo.id)[0]?.source?.commit).toBe(initialSha);
+    expect(reader.pending(checkRule)).toBeUndefined();
+    expect(pendingSettings.size).toBe(0);
+    expect(appliedSettings.get(repo.id)?.commit).toBe(initialSha);
+
+    // 3. Recovery sweep retries the same head and populates both pending rule and settings.
     spy.mockRestore();
     reader.tick();
     await expect

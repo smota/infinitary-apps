@@ -1,8 +1,83 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { isMainThread, Worker } from "node:worker_threads";
-import { readWindowsTable } from "../placed/windowsProcesses";
 import { hostPlatform } from "../platform";
+
+const require = createRequire(import.meta.url);
+
+type WindowsProcessHandle = unknown;
+
+type WindowsProcessApi = {
+  openProcess: (access: number, inherit: number, pid: number) => WindowsProcessHandle | null;
+  terminateProcess: (handle: WindowsProcessHandle, exitCode: number) => number;
+  closeHandle: (handle: WindowsProcessHandle) => number;
+};
+
+const PROCESS_TERMINATE = 0x0001;
+let cachedWinProcessApi: WindowsProcessApi | null | undefined;
+
+function windowsProcessApi(): WindowsProcessApi | null {
+  if (cachedWinProcessApi !== undefined) return cachedWinProcessApi;
+  if (hostPlatform() !== "win32") {
+    cachedWinProcessApi = null;
+    return null;
+  }
+  try {
+    const koffi = require("koffi") as {
+      load: (lib: string) => { func: (sig: string) => (...args: never[]) => unknown };
+    };
+    const kernel32 = koffi.load("kernel32.dll");
+    cachedWinProcessApi = {
+      openProcess: kernel32.func(
+        "void * __stdcall OpenProcess(uint32_t access, int32_t inherit, uint32_t pid)",
+      ) as WindowsProcessApi["openProcess"],
+      terminateProcess: kernel32.func(
+        "int32_t __stdcall TerminateProcess(void *process, uint32_t exitCode)",
+      ) as WindowsProcessApi["terminateProcess"],
+      closeHandle: kernel32.func(
+        "int32_t __stdcall CloseHandle(void *handle)",
+      ) as WindowsProcessApi["closeHandle"],
+    };
+  } catch {
+    cachedWinProcessApi = null;
+  }
+  return cachedWinProcessApi;
+}
+
+function openWindowsProcess(pid: number): WindowsProcessHandle | undefined {
+  const api = windowsProcessApi();
+  if (!api) return undefined;
+  try {
+    return api.openProcess(PROCESS_TERMINATE, 0, pid) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function closeWindowsProcess(handle: WindowsProcessHandle | undefined): void {
+  if (!handle) return;
+  const api = windowsProcessApi();
+  if (!api) return;
+  try {
+    api.closeHandle(handle);
+  } catch {
+    // Handle already closed.
+  }
+}
+
+function terminateAndCloseWindowsProcess(handle: WindowsProcessHandle | undefined): void {
+  if (!handle) return;
+  const api = windowsProcessApi();
+  if (!api) return;
+  try {
+    api.terminateProcess(handle, 1);
+  } catch {
+    // Process already exited.
+  } finally {
+    closeWindowsProcess(handle);
+  }
+}
 
 export class GitWorkerFailureError extends Error {
   readonly code = "ERR_GIT_WORKER_FAILED";
@@ -418,9 +493,7 @@ parentPort.on("message", (msg) => {
 type PendingWorkerCall = {
   args: readonly string[];
   cmd: string;
-  submittedAt: number;
-  launchedAt?: number;
-  pid?: number;
+  processHandle?: WindowsProcessHandle;
   signal?: AbortSignal;
   onAbort?: () => void;
   resolve: (stdout: string) => void;
@@ -450,8 +523,9 @@ function ensureGitWorker(): GitWorkerHandle {
     if ("launched" in reply) {
       const entry = pending.get(reply.launched);
       if (entry) {
-        entry.pid = reply.pid;
-        entry.launchedAt = reply.at;
+        if (reply.pid !== undefined) {
+          entry.processHandle = openWindowsProcess(reply.pid);
+        }
         launchObserver?.(entry.args, entry.signal, reply.at, true);
       }
       return;
@@ -459,6 +533,8 @@ function ensureGitWorker(): GitWorkerHandle {
     const entry = pending.get(reply.id);
     if (!entry) return;
     pending.delete(reply.id);
+    closeWindowsProcess(entry.processHandle);
+    entry.processHandle = undefined;
     if (pending.size === 0) worker.unref();
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
     if ("stdout" in reply) {
@@ -481,25 +557,10 @@ function ensureGitWorker(): GitWorkerHandle {
   });
   const failAll = (caught: Error) => {
     if (currentGitWorker === handle) currentGitWorker = undefined;
-    const table = pending.size > 0 && hostPlatform() === "win32" ? readWindowsTable() : null;
     for (const [id, entry] of pending) {
       pending.delete(id);
-      if (entry.pid !== undefined && table) {
-        const row = table.find((item) => item.pid === entry.pid);
-        const launchedAt = entry.launchedAt ?? Date.now();
-        const isOwned =
-          row !== undefined &&
-          row.parent === process.pid &&
-          (row.bornMs === undefined ||
-            (row.bornMs >= entry.submittedAt - 2_000 && row.bornMs <= launchedAt + 2_000));
-        if (isOwned) {
-          try {
-            process.kill(entry.pid, "SIGTERM");
-          } catch {
-            // Child already exited.
-          }
-        }
-      }
+      terminateAndCloseWindowsProcess(entry.processHandle);
+      entry.processHandle = undefined;
       if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
       entry.reject(caught);
     }
@@ -559,8 +620,7 @@ function runGitInWindowsWorker(
         // Worker is already shutting down; its exit/error handler settles pending calls.
       }
     };
-    const submittedAt = Date.now();
-    handle.pending.set(id, { args, cmd, submittedAt, signal, onAbort, resolve, reject });
+    handle.pending.set(id, { args, cmd, signal, onAbort, resolve, reject });
     handle.worker.ref();
     signal?.addEventListener("abort", onAbort, { once: true });
     try {

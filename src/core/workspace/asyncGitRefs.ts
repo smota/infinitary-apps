@@ -1,3 +1,4 @@
+import { constants } from "node:fs";
 import { lstat, open, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
@@ -184,6 +185,14 @@ async function hasTrustedRepositoryOwnership(
 
 type GitLayout = { gitDir: string; commonDir: string };
 
+function resolveCommonDir(gitDir: string, common: string | null): string | undefined {
+  if (common === null) return gitDir;
+  const stripped = common.replace(/\r?\n$/, "");
+  if (!stripped || stripped !== stripped.trim()) return undefined;
+  if (stripped.includes("\n") || stripped.includes("\r")) return undefined;
+  return resolve(gitDir, stripped);
+}
+
 async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLayout | undefined> {
   const dotGit = join(repo, ".git");
   const info = await stat(dotGit).catch(() => null);
@@ -192,21 +201,21 @@ async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLay
   if (info.isDirectory()) {
     const common = await readTextStrict(join(dotGit, "commondir"), signal);
     if (common === undefined) return undefined;
-    const commonDir = common ? resolve(dotGit, common.trim()) : dotGit;
-    return { gitDir: dotGit, commonDir };
+    const commonDir = resolveCommonDir(dotGit, common);
+    return commonDir ? { gitDir: dotGit, commonDir } : undefined;
   }
   if (!info.isFile()) return undefined;
 
   const content = await readTextStrict(dotGit, signal);
   if (!content || signal?.aborted) return undefined;
   const match = content.match(/^gitdir: ([^\r\n]+)(?:\r?\n)?$/);
-  const rawDir = match?.[1]?.trim();
-  if (!rawDir) return undefined;
+  const rawDir = match?.[1];
+  if (!rawDir || rawDir !== rawDir.trim()) return undefined;
   const gitDir = resolve(repo, rawDir);
   const common = await readTextStrict(join(gitDir, "commondir"), signal);
   if (common === undefined) return undefined;
-  const commonDir = common ? resolve(gitDir, common.trim()) : gitDir;
-  return { gitDir, commonDir };
+  const commonDir = resolveCommonDir(gitDir, common);
+  return commonDir ? { gitDir, commonDir } : undefined;
 }
 
 function parseRemoteNames(config: string): Set<string> | undefined {
@@ -412,7 +421,9 @@ async function readTextBounded(
   if (signal?.aborted) return undefined;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(path, "r");
+    handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const info = await handle.stat();
+    if (!info.isFile()) return undefined;
     const buffer = Buffer.allocUnsafe(maxBytes + 1);
     let offset = 0;
     while (offset < buffer.length) {
