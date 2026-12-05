@@ -554,12 +554,16 @@ export class AxiChannel {
         kept = await claimShellGroup(groups, grant.taskId, pid, { isAuthorized }).catch(
           () => false,
         );
-        if (!kept)
+        if (!kept) {
+          const retainedForClose = groups.jobsForClose(grant.taskId).some((j) => j.group === pid);
           console.warn(
-            hostPlatform() === "win32"
-              ? `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the Windows shell command was refused`
-              : `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
+            retainedForClose
+              ? `[task-commands] retained shell group ${pid} for closed task ${grant.taskId} cleanup and refused release`
+              : hostPlatform() === "win32"
+                ? `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the Windows shell command was refused`
+                : `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
           );
+        }
       }
       const stillLive = isAuthorized() && (groups ? groups.isOpen(grant.taskId) : true);
       if (hostPlatform() === "win32" && (!kept || !stillLive)) {

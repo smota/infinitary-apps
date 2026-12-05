@@ -237,21 +237,23 @@ export class JobManager {
     if (windows) child.stdin?.on("error", () => {});
     let disarmed = false;
     let promoted = false;
-    const disarm = () => {
-      if (disarmed) return;
-      disarmed = true;
-      child.stdin?.end();
-      if (!promoted) killGroup({ child, windows }, "SIGTERM");
-    };
-    const ownerPending = this.pending.get(input.ownerId) ?? new Map<string, () => void>();
-    ownerPending.set(id, disarm);
-    this.pending.set(input.ownerId, ownerPending);
     const dropPending = () => {
       const map = this.pending.get(input.ownerId);
       if (!map) return;
       map.delete(id);
       if (map.size === 0) this.pending.delete(input.ownerId);
     };
+    if (windows) {
+      const disarm = () => {
+        if (disarmed) return;
+        disarmed = true;
+        child.stdin?.end();
+        if (!promoted) killGroup({ child, windows }, "SIGTERM");
+      };
+      const ownerPending = this.pending.get(input.ownerId) ?? new Map<string, () => void>();
+      ownerPending.set(id, disarm);
+      this.pending.set(input.ownerId, ownerPending);
+    }
     let leading: Promise<void> | undefined;
     if (child.pid) {
       const pid = child.pid;
@@ -324,10 +326,10 @@ export class JobManager {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       const becomeJob = () => {
+        this.limited.delete(shellId);
+        if (disarmed || becameJob || exited) return;
         promoted = true;
         if (!leading) dropPending();
-        this.limited.delete(shellId);
-        if (becameJob || exited) return;
         becameJob = true;
         this.jobs.set(id, job);
         this.options.onChange?.();

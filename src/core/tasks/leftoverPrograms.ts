@@ -252,6 +252,28 @@ export type PlacedTasksPart = {
   state(task: string): { closed: boolean };
 };
 
+async function releaseCheckedJobs(
+  shellGroups: Pick<ShellGroups, "releaseClosedJobs"> | undefined,
+  owner: string,
+  ownedGroups: ReadonlyArray<{ group: number; started?: string }>,
+  report: LeftoversReport,
+  holdersOptions: HolderOptions,
+): Promise<void> {
+  if (!shellGroups || report.holders !== "checked") return;
+  if (ownedGroups.length === 0) {
+    shellGroups.releaseClosedJobs(owner, ownedGroups);
+    return;
+  }
+  if (report.programs.some((program) => program.outcome !== "ended" && program.outcome !== "gone")) {
+    return;
+  }
+  if (report.programs.length > 0) {
+    const post = await findFolderHolders([], { ...holdersOptions, ownedGroups });
+    if (post.status !== "checked" || post.holders.length > 0) return;
+  }
+  shellGroups.releaseClosedJobs(owner, ownedGroups);
+}
+
 /**
  * The close order's sweep on a computer that runs work (`inf:session:close`;
  * docs/leftover-programs.md, "On a computer that runs work"): the same
@@ -277,6 +299,14 @@ export function placedLeftovers(
   return async (task, { carriedTo, startedAt, keeps }) => {
     const folders = tasks.folders(task);
     const ownedGroups = carriedTo ? [] : (timing.shellGroups?.jobsForClose(task) ?? []);
+    const holdersOptions: HolderOptions = {
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(ownedGroups.length > 0 ? { ownedGroups } : {}),
+      ownedElsewhere: ownedByOtherTask(
+        task,
+        (owner) => tasks.has(owner) && !tasks.state(owner).closed,
+      ),
+    };
     const report = await sweepLeftovers({
       taskFolder: folders.root,
       ...(timing.pauses
@@ -287,17 +317,10 @@ export function placedLeftovers(
       ...(carriedTo
         ? { handTo: { folder: tasks.folders(carriedTo.task).root, key: carriedTo.key } }
         : {}),
-      holders: {
-        ...(startedAt !== undefined ? { startedAt } : {}),
-        ...(ownedGroups.length > 0 ? { ownedGroups } : {}),
-        ownedElsewhere: ownedByOtherTask(
-          task,
-          (owner) => tasks.has(owner) && !tasks.state(owner).closed,
-        ),
-      },
+      holders: holdersOptions,
       ...timing,
     });
-    if (report.holders === "checked") timing.shellGroups?.releaseClosedJobs(task);
+    await releaseCheckedJobs(timing.shellGroups, task, ownedGroups, report, holdersOptions);
     return report;
   };
 }
@@ -455,6 +478,14 @@ export class LeftoverPrograms {
           join(taskFolder, TEMP_DIR_NAME),
         ];
     const ownedGroups = handTo ? [] : (this.options.shellGroups?.jobsForClose(taskId) ?? []);
+    const holdersOptions: HolderOptions = {
+      ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}),
+      ...(ownedGroups.length > 0 ? { ownedGroups } : {}),
+      ownedElsewhere: ownedByOtherTask(taskId, (owner) => {
+        const other = tasks.get(owner);
+        return other !== undefined && other.status !== "done" && other.status !== "dropped";
+      }),
+    };
     const report = await sweepLeftovers({
       taskFolder,
       ...(this.options.pauses
@@ -466,18 +497,11 @@ export class LeftoverPrograms {
       folders,
       ...(handTo ? { handTo } : {}),
       keeps: keepsAtClose(record.closedReason),
-      holders: {
-        ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}),
-        ...(ownedGroups.length > 0 ? { ownedGroups } : {}),
-        ownedElsewhere: ownedByOtherTask(taskId, (owner) => {
-          const other = tasks.get(owner);
-          return other !== undefined && other.status !== "done" && other.status !== "dropped";
-        }),
-      },
+      holders: holdersOptions,
       ...(this.options.stopTimeMs !== undefined ? { stopTimeMs: this.options.stopTimeMs } : {}),
       ...(this.options.graceMs !== undefined ? { graceMs: this.options.graceMs } : {}),
     });
-    if (report.holders === "checked") this.options.shellGroups?.releaseClosedJobs(taskId);
+    await releaseCheckedJobs(this.options.shellGroups, taskId, ownedGroups, report, holdersOptions);
     noteLeftovers(tasks, taskId, report);
     // The line already names each kept job, so a record that cannot be written loses no word of it.
     try {

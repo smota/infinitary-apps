@@ -26,6 +26,7 @@ export class ShellGroups {
   private readonly groups = new Map<number, ShellGroup>();
   private readonly owners = new Map<string, Set<number>>();
   private readonly closed = new Map<string, Array<{ group: number; started?: string }>>();
+  private readonly pending = new Map<string, Array<{ group: number; started: string }>>();
 
   /** `open` says whether an owner's task is still open; absent, every owner's is. */
   constructor(private readonly open: (owner: string) => boolean = () => true) {}
@@ -47,15 +48,15 @@ export class ShellGroups {
   }
 
   /** A shell started leading `group` for `owner`, born at `started` when known; the answer marks its end. */
-  add(group: number, owner: string, started?: string): () => void {
+  add(group: number, owner: string, started?: string, strict = false): () => void {
     // The system gives a number to a new group only once the old one is empty;
     // on Windows the app makes no job under a number whose old job still holds a program.
-    if (!this.open(owner)) {
+    if (strict && !this.open(owner)) {
       throw new Error(`Cannot add shell group ${group} for closed task ${owner}`);
     }
     const before = this.groups.get(group);
     if (before) {
-      if (this.hasConflict(group, owner, started)) {
+      if (strict && this.hasConflict(group, owner, started)) {
         throw new Error(`Shell group ${group} already belongs to open task ${before.owner}`);
       }
       this.owners.get(before.owner)?.delete(group);
@@ -73,6 +74,21 @@ export class ShellGroups {
   of(group: number): ShellGroup | undefined {
     const shell = this.groups.get(group);
     return shell && this.open(shell.owner) ? { ...shell } : undefined;
+  }
+
+  /** Tracks a Windows job whose adoption is awaiting so a concurrent close sweep sees it. */
+  addPending(group: number, owner: string, started: string): () => void {
+    const entry = { group, started };
+    const list = this.pending.get(owner) ?? [];
+    list.push(entry);
+    this.pending.set(owner, list);
+    return () => {
+      const current = this.pending.get(owner);
+      if (!current) return;
+      const next = current.filter((item) => item !== entry);
+      if (next.length > 0) this.pending.set(owner, next);
+      else this.pending.delete(owner);
+    };
   }
 
   /** Retains a verified job directly in closed-task cleanup when close raced with assignment. */
@@ -100,7 +116,7 @@ export class ShellGroups {
 
   /** Birth-verified job/group associations retained for a closed task's leftover sweep. */
   jobsForClose(owner: string): Array<{ group: number; started?: string }> {
-    const retained = [...(this.closed.get(owner) ?? [])];
+    const retained = [...(this.closed.get(owner) ?? []), ...(this.pending.get(owner) ?? [])];
     if (!this.open(owner)) {
       for (const group of this.owners.get(owner) ?? []) {
         const entry = this.groups.get(group);
@@ -111,8 +127,22 @@ export class ShellGroups {
   }
 
   /** Releases retained job/group associations once the task's leftover sweep has checked them. */
-  releaseClosedJobs(owner: string): void {
-    this.closed.delete(owner);
+  releaseClosedJobs(
+    owner: string,
+    checked?: ReadonlyArray<{ group: number; started?: string }>,
+  ): void {
+    if (checked) {
+      const current = this.closed.get(owner);
+      if (current) {
+        const remaining = current.filter(
+          (entry) => !checked.some((c) => c.group === entry.group && c.started === entry.started),
+        );
+        if (remaining.length > 0) this.closed.set(owner, remaining);
+        else this.closed.delete(owner);
+      }
+    } else {
+      this.closed.delete(owner);
+    }
     if (!this.open(owner)) {
       for (const group of this.owners.get(owner) ?? []) this.groups.delete(group);
       this.owners.delete(owner);
@@ -153,7 +183,7 @@ export function shellGroupsOf(tasks: Pick<TaskService, "get" | "onChange">): She
  */
 export async function claimShellGroup(
   groups: Pick<ShellGroups, "add"> &
-    Partial<Pick<ShellGroups, "isOpen" | "hasConflict" | "retainClosed">>,
+    Partial<Pick<ShellGroups, "isOpen" | "hasConflict" | "retainClosed" | "addPending">>,
   owner: string,
   pid: number,
   options: {
@@ -194,18 +224,7 @@ export async function claimShellGroup(
       if (!liveRoot || liveRoot.exited || !liveRoot.started) continue;
       if (!options.taskRoots) {
         const expectedBirth = processRoots.startedOf(rootPid);
-        if (expectedBirth) {
-          if (liveRoot.started !== expectedBirth) continue;
-        } else {
-          const addedAt = processRoots.addedAtOf(rootPid);
-          if (
-            liveRoot.bornMs !== undefined &&
-            addedAt !== undefined &&
-            liveRoot.bornMs + 2000 < addedAt
-          ) {
-            continue;
-          }
-        }
+        if (!expectedBirth || liveRoot.started !== expectedBirth) continue;
       }
       matchedOwner = true;
     }
@@ -213,7 +232,13 @@ export async function claimShellGroup(
     if (groups.hasConflict?.(pid, owner, row.started)) return false;
     if (groups.isOpen && !groups.isOpen(owner)) return false;
     if (options.isAuthorized && !options.isAuthorized()) return false;
-    const result = await (options.jobs ?? windowsJobs).leadOwn(pid, row.started, rows);
+    const dropPending = groups.addPending?.(pid, owner, row.started);
+    let result: { started: string; adopted: boolean } | undefined;
+    try {
+      result = await (options.jobs ?? windowsJobs).leadOwn(pid, row.started, rows);
+    } finally {
+      dropPending?.();
+    }
     if (!result) return false;
     const stillOpen = !groups.isOpen || groups.isOpen(owner);
     const stillAuthorized = !options.isAuthorized || options.isAuthorized();
@@ -222,8 +247,9 @@ export async function claimShellGroup(
       return false;
     }
     try {
-      groups.add(pid, owner, result.started);
+      groups.add(pid, owner, result.started, true);
     } catch {
+      groups.retainClosed?.(pid, owner, result.started);
       return false;
     }
     return true;

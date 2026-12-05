@@ -362,6 +362,7 @@ describe("a Claude crewmate's shell on Windows", () => {
   it("retains an already-assigned Windows job for close if its task closes while leadOwn runs", async () => {
     let open = true;
     const groups = new ShellGroups(() => open);
+    let jobsDuringLead: Array<{ group: number; started?: string }> = [];
     const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
       appPid: WIN_APP,
       platform: "win32",
@@ -370,12 +371,16 @@ describe("a Claude crewmate's shell on Windows", () => {
       jobs: {
         leadOwn: async (_pid, started) => {
           open = false;
+          jobsDuringLead = groups.jobsForClose("task-w");
           return started ? { started, adopted: true } : undefined;
         },
       },
     });
     expect(claimed).toBe(false);
+    expect(jobsDuringLead).toEqual([{ group: WIN_SHELL, started: WIN_SHELL_BIRTH }]);
     expect(groups.of(WIN_SHELL)).toBeUndefined();
     expect(groups.jobsForClose("task-w")).toEqual([{ group: WIN_SHELL, started: WIN_SHELL_BIRTH }]);
+    groups.releaseClosedJobs("task-w", jobsDuringLead);
+    expect(groups.jobsForClose("task-w")).toEqual([]);
   });
 });

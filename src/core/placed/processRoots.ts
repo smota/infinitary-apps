@@ -3,36 +3,47 @@ export type ProcessGroupOwner = { owner: string; started: string };
 /** Explicit ownership of processes and declared groups; no command-line guessing (folders: `workingFolders`). */
 export class ProcessRoots {
   private readonly roots = new Map<number, string>();
-  private readonly rootBirths = new Map<number, string>();
-  private readonly rootAddedAt = new Map<number, number>();
+  private readonly rootEntries = new Map<number, { owner: string; started?: string }>();
   private readonly groups = new Map<number, ProcessGroupOwner>();
   private readonly protectedRoots = new Set<number>();
 
   add(pid: number, owner: string, protect = false, started?: string): () => void {
+    const entry = { owner, ...(started ? { started } : {}) };
     this.roots.set(pid, owner);
-    this.rootAddedAt.set(pid, Date.now());
-    if (started) this.rootBirths.set(pid, started);
-    else this.rootBirths.delete(pid);
+    this.rootEntries.set(pid, entry);
     if (protect) this.protectedRoots.add(pid);
     return () => {
-      if (this.roots.get(pid) !== owner) return;
+      if (this.rootEntries.get(pid) !== entry) return;
       this.roots.delete(pid);
-      this.rootBirths.delete(pid);
-      this.rootAddedAt.delete(pid);
+      this.rootEntries.delete(pid);
       this.protectedRoots.delete(pid);
     };
   }
 
-  setStarted(pid: number, owner: string, started: string): void {
-    if (this.roots.get(pid) === owner) this.rootBirths.set(pid, started);
+  /** Binds `started` to the exact registration returned by `add`, returning a setter for async birth reads. */
+  addWithBirth(pid: number, owner: string, protect = false): {
+    release: () => void;
+    setStarted: (started: string) => void;
+  } {
+    const entry: { owner: string; started?: string } = { owner };
+    this.roots.set(pid, owner);
+    this.rootEntries.set(pid, entry);
+    if (protect) this.protectedRoots.add(pid);
+    return {
+      release: () => {
+        if (this.rootEntries.get(pid) !== entry) return;
+        this.roots.delete(pid);
+        this.rootEntries.delete(pid);
+        this.protectedRoots.delete(pid);
+      },
+      setStarted: (started: string) => {
+        if (this.rootEntries.get(pid) === entry) entry.started = started;
+      },
+    };
   }
 
   startedOf(pid: number): string | undefined {
-    return this.rootBirths.get(pid);
-  }
-
-  addedAtOf(pid: number): number | undefined {
-    return this.rootAddedAt.get(pid);
+    return this.rootEntries.get(pid)?.started;
   }
 
   protected(): ReadonlySet<number> {

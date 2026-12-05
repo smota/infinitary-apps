@@ -547,7 +547,10 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       windowsHide: true,
     });
     children.push(child);
-    const releaseRoot = processRoots.add(child.pid ?? 0, "task");
+    const { release: releaseRoot, setStarted } = processRoots.addWithBirth(child.pid ?? 0, "task");
+    const preRows = await readWindowsTable();
+    const childBirth = preRows?.find((r) => r.pid === child.pid)?.started;
+    if (childBirth) setStarted(childBirth);
     let output = "";
     child.stdout?.on("data", (chunk) => {
       output += chunk.toString();
@@ -837,8 +840,14 @@ process.exit(0);
           },
         );
         children.push(liveChild);
-        const releaseRoot = processRoots.add(liveChild.pid ?? 0, "task-revoke");
+        const { release: releaseRoot, setStarted } = processRoots.addWithBirth(
+          liveChild.pid ?? 0,
+          "task-revoke",
+        );
         try {
+          const liveRows = await readWindowsTable();
+          const liveBirth = liveRows?.find((r) => r.pid === liveChild.pid)?.started;
+          if (liveBirth) setStarted(liveBirth);
           await expect
             .poll(() => typeof releaseLead === "function", { timeout: 10_000 })
             .toBe(true);
