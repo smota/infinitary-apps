@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { generatedPaths, git, nearestAncestor } from "./git";
+import { isGitWorkerFailure } from "./gitProcess";
 
 /**
  * The ref a review diff is measured from: the default branch read in place
@@ -144,8 +145,8 @@ export async function defaultBranchName(repo: string, signal?: AbortSignal): Pro
       { signal },
     );
     if (head.startsWith("origin/")) return head.slice("origin/".length);
-  } catch {
-    if (signal?.aborted) throw signal.reason;
+  } catch (caught) {
+    if (signal?.aborted || isGitWorkerFailure(caught)) throw caught;
     // origin/HEAD is only set by a clone; many repositories never have it.
   }
   for (const name of ["main", "master"]) {
@@ -158,8 +159,8 @@ export async function defaultBranchName(repo: string, signal?: AbortSignal): Pro
   }
   try {
     return await git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"], { signal });
-  } catch {
-    if (signal?.aborted) throw signal.reason;
+  } catch (caught) {
+    if (signal?.aborted || isGitWorkerFailure(caught)) throw caught;
     return "main";
   }
 }
@@ -173,8 +174,8 @@ export async function resolveCommit(
     return (
       (await git(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { signal })) || null
     );
-  } catch {
-    if (signal?.aborted) throw signal.reason;
+  } catch (caught) {
+    if (signal?.aborted || isGitWorkerFailure(caught)) throw caught;
     return null;
   }
 }
@@ -188,8 +189,8 @@ export async function isAncestor(
   try {
     await git(repo, ["merge-base", "--is-ancestor", ancestor, descendant], { signal });
     return true;
-  } catch {
-    if (signal?.aborted) throw signal.reason;
+  } catch (caught) {
+    if (signal?.aborted || isGitWorkerFailure(caught)) throw caught;
     return false;
   }
 }

@@ -3,7 +3,24 @@ import { spawn } from "node:child_process";
 import { isMainThread, Worker } from "node:worker_threads";
 import { hostPlatform } from "../platform";
 
-const backgroundGitGate = new AsyncLocalStorage<() => Promise<void>>();
+export class GitWorkerFailureError extends Error {
+  readonly code = "ERR_GIT_WORKER_FAILED";
+  constructor(message: string) {
+    super(message);
+    this.name = "GitWorkerFailureError";
+  }
+}
+
+export function isGitWorkerFailure(error: unknown): error is GitWorkerFailureError {
+  return error instanceof GitWorkerFailureError;
+}
+
+type BackgroundGitGate = {
+  wait: () => Promise<void>;
+  paceMs: () => number;
+};
+
+const backgroundGitGate = new AsyncLocalStorage<BackgroundGitGate>();
 let launchObserver:
   | ((
       args: readonly string[],
@@ -14,14 +31,16 @@ let launchObserver:
   | undefined;
 
 /**
- * Runs `fn` with a pacing gate invoked before every `runGitProcess` launch
- * inside its async context, leaving direct/non-background callers unpaced.
+ * Runs `fn` with a background pacing policy applied at the actual Git launch
+ * boundary per platform (POSIX host gate; Windows worker spawn boundary).
  */
 export function withBackgroundGitGate<T>(
-  gate: () => Promise<void>,
+  gate: BackgroundGitGate | (() => Promise<void>),
   fn: () => Promise<T>,
 ): Promise<T> {
-  return backgroundGitGate.run(gate, fn);
+  const normalized: BackgroundGitGate =
+    typeof gate === "function" ? { wait: gate, paceMs: () => 45 } : gate;
+  return backgroundGitGate.run(normalized, fn);
 }
 
 /** Test-only hook observing `runGitProcess` launches after any pacing gate and abort check. */
@@ -67,9 +86,6 @@ export async function runGitProcess(
 ): Promise<string> {
   const gate = backgroundGitGate.getStore();
   const { maxBuffer, timeoutMs, signal } = options;
-  if (gate) {
-    await gate();
-  }
   const cmd = [file, ...args].join(" ");
   if (gate !== undefined && hostPlatform() === "win32" && isMainThread) {
     return runGitInWindowsWorker(file, args, cmd, {
@@ -77,7 +93,11 @@ export async function runGitProcess(
       maxBuffer,
       timeoutMs,
       signal,
+      paceMs: gate.paceMs(),
     });
+  }
+  if (gate) {
+    await gate.wait();
   }
   const ownGroup = (Boolean(timeoutMs) || signal !== undefined) && hostPlatform() !== "win32";
   return new Promise((resolve, reject) => {
@@ -130,6 +150,7 @@ function abortError(signal: AbortSignal): Error {
 
 type SubprocessErrorPayload = {
   aborted?: boolean;
+  hasFailure?: boolean;
   message: string;
   name?: string;
   code?: string | number | null;
@@ -169,6 +190,7 @@ const SUBPROCESS_RUNNER_SOURCE = `(function(deps, req, done) {
   } catch (caught) {
     done({
       error: {
+        hasFailure: true,
         name: caught && caught.name,
         code: caught && caught.code,
         errno: caught && caught.errno,
@@ -225,6 +247,7 @@ const SUBPROCESS_RUNNER_SOURCE = `(function(deps, req, done) {
           stderr: stderr
         }
       : {
+          hasFailure: Boolean(failure),
           name: failure && failure.name,
           code: (failure && failure.code) !== undefined ? failure.code : code,
           errno: failure && failure.errno,
@@ -285,8 +308,7 @@ function buildSubprocessError(cmd: string, payload: SubprocessErrorPayload): Err
     ...(payload.errno !== undefined ? { errno: payload.errno } : {}),
     ...(payload.syscall !== undefined ? { syscall: payload.syscall } : {}),
     ...(payload.path !== undefined ? { path: payload.path } : {}),
-    killed: payload.killed,
-    signal: payload.signal,
+    ...(payload.hasFailure ? {} : { killed: payload.killed, signal: payload.signal }),
     cmd,
     stdout: payload.stdout,
     stderr: payload.stderr,
@@ -303,7 +325,6 @@ const { parentPort } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
 const runSubprocess = ${SUBPROCESS_RUNNER_SOURCE};
 const active = new Map();
-const WORKER_PACE_MS = 45;
 let lastSpawnAt = 0;
 let paceQueue = Promise.resolve();
 parentPort.on("message", (msg) => {
@@ -312,7 +333,7 @@ parentPort.on("message", (msg) => {
     if (cancel) cancel();
     return;
   }
-  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch } = msg;
+  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch, paceMs } = msg;
   const isCancelled = () => cancelFlag && Atomics.load(cancelFlag, 0) !== 0;
   paceQueue = paceQueue.then(
     () =>
@@ -355,7 +376,8 @@ parentPort.on("message", (msg) => {
           );
           active.set(id, stop);
         };
-        const waitMs = Math.max(0, WORKER_PACE_MS - (Date.now() - lastSpawnAt));
+        const delayMs = typeof paceMs === "number" ? paceMs : 45;
+        const waitMs = Math.max(0, delayMs - (Date.now() - lastSpawnAt));
         if (waitMs === 0) startRun();
         else setTimeout(startRun, waitMs);
       }),
@@ -423,10 +445,10 @@ function ensureGitWorker(): GitWorkerHandle {
       entry.reject(caught);
     }
   };
-  worker.once("error", failAll);
+  worker.once("error", (caught) => failAll(new GitWorkerFailureError(caught.message)));
   worker.once("exit", (code) => {
     if (pending.size > 0) {
-      failAll(new Error(`Git worker exited unexpectedly with code ${code}`));
+      failAll(new GitWorkerFailureError(`Git worker exited unexpectedly with code ${code}`));
     } else if (currentGitWorker === handle) {
       currentGitWorker = undefined;
     }
@@ -439,6 +461,7 @@ function ensureGitWorker(): GitWorkerHandle {
 export async function terminateGitWorkerForTest(): Promise<void> {
   const handle = currentGitWorker;
   if (!handle) return;
+  if (currentGitWorker === handle) currentGitWorker = undefined;
   await handle.worker.terminate();
 }
 
@@ -451,9 +474,10 @@ function runGitInWindowsWorker(
     maxBuffer: number;
     timeoutMs?: number;
     signal?: AbortSignal;
+    paceMs: number;
   },
 ): Promise<string> {
-  const { env, maxBuffer, timeoutMs, signal } = options;
+  const { env, maxBuffer, timeoutMs, signal, paceMs } = options;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(Object.assign(abortError(signal), { cmd, stdout: "", stderr: "" }));
@@ -478,6 +502,7 @@ function runGitInWindowsWorker(
       timeoutMs,
       cancelFlag,
       observeLaunch: launchObserver !== undefined,
+      paceMs,
     });
   });
 }

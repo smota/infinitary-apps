@@ -226,6 +226,10 @@ export class ProjectFileRules {
     }
   }
 
+  private paceDelayMs(): number {
+    return Math.min(50, Math.floor(30_000 / Math.max(1, this.staggerPending.size + 1)));
+  }
+
   /**
    * Shared pacing gate for both normal sweeps and isolated slow retries so
    * background Git launches stay spaced without letting a hung repo block others.
@@ -233,10 +237,7 @@ export class ProjectFileRules {
   private async paceBackgroundGit(signal?: AbortSignal): Promise<void> {
     if (!signal) return;
     if (signal.aborted) throw signal.reason;
-    const delayLimitMs = Math.min(
-      50,
-      Math.floor(30_000 / Math.max(1, this.staggerPending.size + 1)),
-    );
+    const delayLimitMs = this.paceDelayMs();
     const slot = this.paceChain.then(
       () =>
         new Promise<void>((resolve) => {
@@ -446,7 +447,10 @@ export class ProjectFileRules {
     const runBody = () => this.readOnce(repoId, reading, ask.fetch, ask.signal);
     const run = (
       ask.signal
-        ? withBackgroundGitGate(() => this.paceBackgroundGit(ask.signal), runBody)
+        ? withBackgroundGitGate(
+            { wait: () => this.paceBackgroundGit(ask.signal), paceMs: () => this.paceDelayMs() },
+            runBody,
+          )
         : runBody()
     )
       .catch(() => {

@@ -10,6 +10,7 @@ import {
   settingsOf,
 } from "@shared/projectFiles";
 import { git } from "../workspace/git";
+import { isGitWorkerFailure } from "../workspace/gitProcess";
 
 /**
  * A repository's `.infinitary` folder as committed at one version
@@ -67,7 +68,7 @@ export async function commitsTouching(
   const ancestor = await git(repoDir, ["merge-base", "--is-ancestor", from, to], { signal }).then(
     () => true,
     (error) => {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || isGitWorkerFailure(error)) throw error;
       return false;
     },
   );
@@ -88,7 +89,7 @@ export async function commitsLanded(
 ): Promise<string[] | undefined> {
   const parents = await git(repoDir, ["rev-list", "--parents", "-n", "1", sha], { signal }).catch(
     (error) => {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || isGitWorkerFailure(error)) throw error;
       return "";
     },
   );
@@ -96,7 +97,7 @@ export async function commitsLanded(
   if (!self) return undefined;
   if (!first || rest.length === 0) return [self];
   const out = await git(repoDir, ["rev-list", `${first}..${self}`], { signal }).catch((error) => {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isGitWorkerFailure(error)) throw error;
     return "";
   });
   return out.split("\n").filter(Boolean);

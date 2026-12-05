@@ -46,6 +46,7 @@ import {
   releaseTaskRemote,
   taskRemoteName,
 } from "./git";
+import { isGitWorkerFailure } from "./gitProcess";
 import { landBesideFolder } from "./localLand";
 import { composedName, requireNamedRange } from "./naming";
 import {
@@ -853,7 +854,7 @@ export class WorkspaceService {
     signal?: AbortSignal,
   ): Promise<DispatchBase> {
     const remotes = await git(repo, ["remote"], { signal }).catch((error) => {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || isGitWorkerFailure(error)) throw error;
       return "";
     });
     if (!remotes.split("\n").some((remote) => remote.trim() === remoteName)) {

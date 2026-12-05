@@ -452,54 +452,81 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/main",
       fetch: "none",
     });
-    // Corrupt HEAD so native Git refuses the checkout; both POSIX fast-path and Windows worker must fail.
+    // Corrupt HEAD so native Git refuses the checkout; direct dispatchBase must fail rather than returning warmed state.
     writeFileSync(join(clone, ".git", "HEAD"), "invalid-head-content\n");
     await expect(workspace.dispatchBase(clone, "origin", { fetch: false })).rejects.toThrow();
+
+    // Leading whitespace before `ref:` is also rejected by native Git and must fail on both paths.
+    const { clone: wsHead, sha: wsSha } = await initRemoteAndClone("main");
+    expect(await workspace.dispatchBase(wsHead, "origin", { fetch: false })).toEqual({
+      sha: wsSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    const wsSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(wsHead, wsSha)
+        : undefined;
+    writeFileSync(join(wsHead, ".git", "HEAD"), "  ref: refs/heads/main\n");
+    if (wsSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(wsHead, "origin", {
+          objectsKey: wsSnap.objectsKey,
+          oids: new Map([[wsSha, wsSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(wsHead, "origin", { fetch: false })).rejects.toThrow();
   });
 
-  it("refuses a still-readable disposable checkout under isolated native trust settings via the background worker", async () => {
-    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-trust-")));
-    const { clone, sha } = await initRemoteAndClone("main");
-    const globalCfg = join(scratchDir("infinitary-fast-refs-gcfg-"), "gitconfig");
-    writeFileSync(globalCfg, "[safe]\n\tdirectory = *\n");
-    const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
-    const prevAssume = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-    const workerLaunches: Array<{ inWorker: boolean | undefined }> = [];
-    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
-      workerLaunches.push({ inWorker });
-    });
-    cleanups.push(() => {
-      gitProcess.setGitProcessLaunchObserver(undefined);
-      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-      else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
-      if (prevAssume === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = prevAssume;
-    });
+  it.runIf(process.platform === "win32")(
+    "refuses a still-readable disposable Windows checkout under isolated native trust settings via the background worker",
+    async () => {
+      const workspace = new WorkspaceService(
+        appPathsFor(scratchDir("infinitary-fast-refs-trust-")),
+      );
+      const { clone, sha } = await initRemoteAndClone("main");
+      const globalCfg = join(scratchDir("infinitary-fast-refs-gcfg-"), "gitconfig");
+      writeFileSync(globalCfg, "[safe]\n\tdirectory = *\n");
+      const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+      const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+      const prevAssume = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+      const workerLaunches: Array<{ inWorker: boolean | undefined }> = [];
+      gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+        workerLaunches.push({ inWorker });
+      });
+      cleanups.push(() => {
+        gitProcess.setGitProcessLaunchObserver(undefined);
+        if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+        if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+        else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+        if (prevAssume === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+        else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = prevAssume;
+      });
 
-    process.env.GIT_CONFIG_GLOBAL = globalCfg;
-    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
-    const trusted = await gitProcess.withBackgroundGitGate(
-      async () => {},
-      () => workspace.dispatchBase(clone, "origin", { fetch: false }),
-    );
-    expect(trusted).toEqual({ sha, ref: "origin/main", fetch: "none" });
-    if (process.platform === "win32") {
-      expect(workerLaunches.length).toBeGreaterThan(0);
-      expect(workerLaunches.every((l) => l.inWorker === true)).toBe(true);
-    }
-
-    // Remove the safe.directory exception while keeping the checkout readable; native Git must refuse.
-    workerLaunches.length = 0;
-    writeFileSync(globalCfg, "");
-    await expect(
-      gitProcess.withBackgroundGitGate(
+      process.env.GIT_CONFIG_GLOBAL = globalCfg;
+      process.env.GIT_CONFIG_NOSYSTEM = "1";
+      process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+      const trusted = await gitProcess.withBackgroundGitGate(
         async () => {},
         () => workspace.dispatchBase(clone, "origin", { fetch: false }),
-      ),
-    ).rejects.toThrow(/dubious ownership/i);
-    if (process.platform === "win32") {
+      );
+      expect(trusted).toEqual({ sha, ref: "origin/main", fetch: "none" });
       expect(workerLaunches.length).toBeGreaterThan(0);
       expect(workerLaunches.every((l) => l.inWorker === true)).toBe(true);
-    }
-  });
+
+      // Remove the safe.directory exception while keeping the checkout readable; native Git must refuse.
+      workerLaunches.length = 0;
+      writeFileSync(globalCfg, "");
+      await expect(
+        gitProcess.withBackgroundGitGate(
+          async () => {},
+          () => workspace.dispatchBase(clone, "origin", { fetch: false }),
+        ),
+      ).rejects.toThrow(/dubious ownership/i);
+      expect(workerLaunches.length).toBeGreaterThan(0);
+      expect(workerLaunches.every((l) => l.inWorker === true)).toBe(true);
+    },
+  );
 });

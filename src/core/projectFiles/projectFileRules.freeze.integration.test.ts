@@ -186,9 +186,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
     // Pass 2 (steady-state minute pass): 0 git spawns on POSIX; Windows worker launches off the main thread.
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
-    const pass2Launches: Array<{ inWorker: boolean | undefined }> = [];
-    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
-      pass2Launches.push({ inWorker });
+    const pass2Launches: Array<{ inWorker: boolean | undefined; at: number }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, at, inWorker) => {
+      pass2Launches.push({ inWorker, at });
     });
     cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
     const pass2Open = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
@@ -203,6 +203,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
     } else {
       expect(pass2Launches.length).toBeGreaterThan(0);
       expect(pass2Launches.every((launch) => launch.inWorker === true)).toBe(true);
+      for (let i = 1; i < pass2Launches.length; i += 1) {
+        const current = pass2Launches[i];
+        const previous = pass2Launches[i - 1];
+        if (!current || !previous) throw new Error("Expected launch timestamps");
+        expect(current.at - previous.at).toBeGreaterThanOrEqual(40);
+      }
     }
     expect(maxConcurrentHeads).toBe(1);
     if (pass2Open && pass2Close) {
@@ -906,26 +912,39 @@ describe("ProjectFileRules minute-pass stalls", () => {
         expect(current.at - previous.at).toBeGreaterThanOrEqual(35);
       }
 
-      // 2. Queued cancellation: hold the worker queue with a first request while a second queues
-      // behind the worker's pacing slot, then abort the queued request before it spawns.
+      // 2. Queued cancellation: hold the worker queue behind an acknowledged slow spawn while
+      // a second request queues in the worker's pacing slot, then abort it before it spawns.
       observed.length = 0;
+      let onFirstSpawned: (() => void) | undefined;
+      const firstSpawned = new Promise<void>((resolve) => {
+        onFirstSpawned = resolve;
+      });
+      gitProcess.setGitProcessLaunchObserver((args, _signal, at, inWorker) => {
+        observed.push({ args, inWorker, at });
+        onFirstSpawned?.();
+      });
       const queuedAbort = new AbortController();
       const queuedReason = new Error("queued-cancel");
       const firstRun = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
-          gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+          gitProcess.runGitProcess(process.execPath, ["-e", "setTimeout(() => {}, 250)"], {
             env: process.env,
             maxBuffer: 1024 * 1024,
           }),
       );
+      await firstSpawned;
       let releaseQueuedGate: (() => void) | undefined;
       const queuedGateEntered = new Promise<void>((resolve) => {
         releaseQueuedGate = resolve;
       });
       const secondQueued = gitProcess.withBackgroundGitGate(
-        async () => {
-          releaseQueuedGate?.();
+        {
+          wait: async () => {},
+          paceMs: () => {
+            releaseQueuedGate?.();
+            return 45;
+          },
         },
         () =>
           gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "--short", "HEAD"], {
@@ -995,21 +1014,26 @@ describe("ProjectFileRules minute-pass stalls", () => {
         ),
       ).rejects.toMatchObject({ code: 128, killed: false, signal: null });
 
-      let spawnErr: unknown;
-      try {
-        await gitProcess.withBackgroundGitGate(
-          async () => {},
-          () =>
+      const [enoentResult, healthySibling] = await gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          Promise.allSettled([
             gitProcess.runGitProcess("nonexistent-git-binary-xyz", ["--version"], {
               env: process.env,
               maxBuffer: 1024 * 1024,
             }),
-        );
-      } catch (caught) {
-        spawnErr = caught;
-      }
-      expect(spawnErr).toMatchObject({ code: "ENOENT", killed: false, signal: null });
+            gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            }),
+          ]),
+      );
+      expect(enoentResult.status).toBe("rejected");
+      const spawnErr = enoentResult.status === "rejected" ? enoentResult.reason : undefined;
+      expect(spawnErr).toMatchObject({ code: "ENOENT" });
       expect(typeof (spawnErr as NodeJS.ErrnoException).errno).toBe("number");
+      expect((spawnErr as { killed?: boolean }).killed).toBeUndefined();
+      expect(healthySibling).toMatchObject({ status: "fulfilled" });
 
       let overflowErr: unknown;
       try {
@@ -1026,10 +1050,31 @@ describe("ProjectFileRules minute-pass stalls", () => {
       }
       expect(overflowErr).toBeInstanceOf(RangeError);
       expect(overflowErr).toMatchObject({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+      expect((overflowErr as { killed?: boolean }).killed).toBeUndefined();
 
-      // Terminate the worker and verify a replacement worker handles subsequent calls cleanly.
-      await gitProcess.terminateGitWorkerForTest();
-      const headAfterReplace = await gitProcess.withBackgroundGitGate(
+      // Overlap in-flight work with worker termination and immediate replacement work so the old
+      // worker settles its own pending call with GitWorkerFailureError without affecting the new worker.
+      let onVictimSpawned: (() => void) | undefined;
+      const victimSpawned = new Promise<void>((resolve) => {
+        onVictimSpawned = resolve;
+      });
+      gitProcess.setGitProcessLaunchObserver(() => {
+        onVictimSpawned?.();
+      });
+      const victim = gitProcess.withBackgroundGitGate(
+        async () => {},
+        () =>
+          gitProcess.runGitProcess(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+            env: process.env,
+            maxBuffer: 1024 * 1024,
+          }),
+      );
+      const victimRejection = expect(victim).rejects.toSatisfy((err: unknown) =>
+        gitProcess.isGitWorkerFailure(err),
+      );
+      await victimSpawned;
+      const termination = gitProcess.terminateGitWorkerForTest();
+      const replacement = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
           gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
@@ -1037,7 +1082,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
             maxBuffer: 1024 * 1024,
           }),
       );
-      expect(headAfterReplace.trim()).toBe(repo.sha);
+      await termination;
+      await victimRejection;
+      expect((await replacement).trim()).toBe(repo.sha);
     },
   );
 });
