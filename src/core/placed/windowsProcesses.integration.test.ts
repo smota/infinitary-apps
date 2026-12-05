@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -206,7 +206,7 @@ import { createServer } from "node:net";
 import { JobManager } from ${JSON.stringify(resolve(__dirname, "../jobs/jobManager.ts"))};
 import { readProcesses } from ${JSON.stringify(resolve(__dirname, "./processResources.ts"))};
 import { windowsFfiWorker } from ${JSON.stringify(resolve(__dirname, "./windowsFfiWorker.ts"))};
-import { terminateWindowsRun, WindowsJobs, windowsJobs } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
+import { terminateWindowsRun, WindowsJobs, windowsJobs, windowsRunHolds } from ${JSON.stringify(resolve(__dirname, "./windowsProcesses.ts"))};
 const jobs = new JobManager({ onExit: () => {} });
 const outcome = await jobs.run({ ownerId: "task", command: process.argv[2] ?? "", cwd: process.argv[3] ?? "." });
 const jobsCount = windowsJobs.members()?.size ?? 0;
@@ -216,6 +216,7 @@ let adoptedGrandchild = false;
 const ownerSockets = new Set();
 const ownerServer = createServer((socket) => {
   ownerSockets.add(socket);
+  socket.on("error", () => {});
   socket.on("close", () => ownerSockets.delete(socket));
 });
 await new Promise((res) => ownerServer.listen(0, "127.0.0.1", res));
@@ -255,6 +256,12 @@ try {
     if (preGrand > 0 && preGrandStarted) {
       if (terminateWindowsRun(preGrand, preGrandStarted) === "refused") {
         stopRefused = true;
+      } else {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && windowsRunHolds(preGrand, preGrandStarted)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (windowsRunHolds(preGrand, preGrandStarted)) stopRefused = true;
       }
     }
   } finally {
@@ -697,12 +704,14 @@ require('node:fs').writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({pid
 setInterval(()=>{},1000);
 `,
     );
+    const entryFile = join(dir, "payload-entered.txt");
     const spawnFile = join(dir, "grand.spawn.json");
     const interScript = join(dir, "inter.js");
     writeFileSync(
       interScript,
       `const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(entryFile)}, 'entered');
 const c = spawn(process.execPath, [${JSON.stringify(grandScript)}], { cwd: ${JSON.stringify(outsideDir)}, detached: true, stdio: 'ignore', windowsHide: true });
 c.once('spawn', () => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.stringify({ pid: c.pid })); process.exit(0); });
 c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.stringify({ error: e.message })); process.exit(1); });
@@ -726,13 +735,20 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
     const leadSpy = vi
       .spyOn(windowsJobs, "leadOwn")
       .mockImplementation(async (pid, expectedStarted, rows) => {
-        const ranBeforeLead = existsSync(outFile);
+        const ranBeforeLead = existsSync(entryFile) || existsSync(outFile);
         const result = await realLeadOwn(pid, expectedStarted, rows);
         const membersAtRelease = result ? (windowsJobs.members()?.get(pid) ?? []) : [];
         const tableAtRelease = result ? await readProcesses() : null;
-        const bashRow = tableAtRelease?.find((r) => r.pid === pid && !r.exited);
         await new Promise((r) => setTimeout(r, 100));
-        const payloadRanBeforeRelease = ranBeforeLead || existsSync(outFile);
+        const payloadRanBeforeRelease = ranBeforeLead || existsSync(entryFile) || existsSync(outFile);
+        const byPidAtRelease = new Map((tableAtRelease ?? []).map((r) => [r.pid, r]));
+        const bashCandidates = (tableAtRelease ?? []).filter(
+          (r) =>
+            !r.exited &&
+            (r.pid === pid ||
+              (descendsFrom(r.pid, pid, byPidAtRelease) === true &&
+                r.name?.toLowerCase().includes("bash"))),
+        );
         const verifiedMembers = membersAtRelease.filter((memberPid) => {
           const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
           return Boolean(
@@ -740,11 +756,15 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
               row.jobs?.some((j) => j.group === pid && j.started === result?.started),
           );
         });
-        const bashVerified = Boolean(
-          bashRow?.started?.match(/^win:\d+$/) &&
-            bashRow.jobs?.some((j) => j.group === pid && j.started === result?.started) &&
-            membersAtRelease.includes(pid),
-        );
+        const bashVerified =
+          bashCandidates.length > 0 &&
+          bashCandidates.every((candidate) =>
+            Boolean(
+              candidate.started?.match(/^win:\d+$/) &&
+                candidate.jobs?.some((j) => j.group === pid && j.started === result?.started) &&
+                membersAtRelease.includes(candidate.pid),
+            ),
+          );
         leadCheck = {
           pid,
           ...(result?.started ? { started: result.started } : {}),
@@ -892,53 +912,85 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
       await new Promise((resolve) => setTimeout(resolve, 250));
       expect(existsSync(markerFile)).toBe(false);
 
-      // Also verify a cancelled foreground command settles within its cap without promotion
-      // even when a descendant keeps inherited stdout open past killForOwner.
+      // Also verify a cancelled foreground command settles at its cap without promotion
+      // when a detached descendant holds inherited stdout open past killForOwner.
       const exits: string[] = [];
       const capJobs = new JobManager({
         onExit: (ev) => exits.push(ev.jobId),
+      });
+      const capSockets = new Set<Socket>();
+      const capOwner = await listen((socket) => {
+        capSockets.add(socket);
+        socket.on("close", () => capSockets.delete(socket));
       });
       const heldFile = join(dir, "held.json");
       const holdChildScript = join(dir, "holdChild.js");
       writeFileSync(
         holdChildScript,
-        `require("node:fs").writeFileSync(${JSON.stringify(heldFile)}, JSON.stringify({ pid: process.pid }));
+        `const os = require("node:net").connect(${capOwner.port}, "127.0.0.1");
+os.on("end", () => process.exit(0));
+os.on("close", () => process.exit(0));
+os.on("error", () => process.exit(0));
+require("node:fs").writeFileSync(${JSON.stringify(heldFile)}, JSON.stringify({ pid: process.pid }));
 process.stdout.write("held\\n");
 setInterval(() => {}, 1000);
 `,
       );
+      const openFile = join(dir, "open.json");
       const holdOpen = join(dir, "holdOpen.js");
       writeFileSync(
         holdOpen,
         `const { spawn } = require("node:child_process");
+const os = require("node:net").connect(${capOwner.port}, "127.0.0.1");
+os.on("end", () => process.exit(0));
+os.on("close", () => process.exit(0));
+os.on("error", () => process.exit(0));
+require("node:fs").writeFileSync(${JSON.stringify(openFile)}, JSON.stringify({ pid: process.pid }));
 spawn(process.execPath, [${JSON.stringify(holdChildScript)}], { detached: true, stdio: ["ignore", 1, 2], windowsHide: true });
 setInterval(() => {}, 1000);
 `,
       );
+      const capMs = 300;
+      const startedCapAt = Date.now();
       const capRun = capJobs.run({
         ownerId: "task-cap-cancel",
         command: `"${node}" "${holdOpen.replace(/\\/g, "/")}"`,
         cwd: dir,
-        capMs: 300,
+        capMs,
       });
+      const prevSystemRoot = process.env.SystemRoot;
+      const killSpy = vi.spyOn(ChildProcess.prototype, "kill");
       try {
-        await expect.poll(() => existsSync(heldFile), { timeout: 10_000 }).toBe(true);
-        const cancelAt = Date.now();
+        await expect
+          .poll(() => existsSync(heldFile) && existsSync(openFile) && capSockets.size >= 2, {
+            timeout: 10_000,
+          })
+          .toBe(true);
+        killSpy.mockClear();
+        process.env.SystemRoot = join(dir, "no-win");
         capJobs.killForOwner("task-cap-cancel");
         const capOutcome = await capRun;
+        const elapsedMs = Date.now() - startedCapAt;
         expect(capOutcome).toMatchObject({ kind: "done", exitCode: null });
-        expect(Date.now() - cancelAt).toBeLessThan(900);
+        expect(elapsedMs).toBeGreaterThanOrEqual(capMs - 30);
+        expect(elapsedMs).toBeLessThan(capMs + 500);
+        await expect.poll(() => killSpy.mock.calls.length, { timeout: 2_000 }).toBe(1);
         expect(capJobs.runningJobCount("task-cap-cancel")).toBe(0);
         expect(exits).toEqual([]);
       } finally {
-        if (existsSync(heldFile)) {
-          const held = JSON.parse(readFileSync(heldFile, "utf8")) as { pid?: number };
-          if (held.pid && alive(held.pid)) {
-            try {
-              process.kill(held.pid);
-            } catch {}
+        killSpy.mockRestore();
+        if (prevSystemRoot === undefined) delete process.env.SystemRoot;
+        else process.env.SystemRoot = prevSystemRoot;
+        await closeOwnerSockets(capOwner, capSockets);
+        for (const f of [heldFile, openFile]) {
+          if (existsSync(f)) {
+            const info = JSON.parse(readFileSync(f, "utf8")) as { pid?: number };
+            if (info.pid) {
+              await expect.poll(() => alive(info.pid ?? 0), { timeout: 10_000 }).toBe(false);
+            }
           }
         }
+        capJobs.disposeAll();
       }
     } finally {
       spy.mockRestore();
@@ -1172,13 +1224,13 @@ setInterval(() => {}, 1000);
             expect(["sent", "gone"]).toContain(stopOutcome);
           }
           expect(stillHolding).toBe(false);
-        } else if (existsSync(join(dir, "left.json.spawn"))) {
+        } else {
+          expect(existsSync(join(dir, "left.json.spawn"))).toBe(true);
           const spawned = JSON.parse(readFileSync(join(dir, "left.json.spawn"), "utf8")) as {
             pid?: number;
           };
-          if (spawned.pid) {
-            await expect.poll(() => alive(spawned.pid ?? 0), { timeout: 10_000 }).toBe(false);
-          }
+          expect(spawned.pid).toBeGreaterThan(0);
+          await expect.poll(() => alive(spawned.pid ?? 0), { timeout: 10_000 }).toBe(false);
         }
       }
       expect(ownerDrained).toBe(true);

@@ -198,9 +198,14 @@ export async function sweepLeftovers(input: LeftoverSweep): Promise<LeftoversRep
         )
       : [];
   const programs = [...paused, ...endedHolders];
+  const upsertProgram = (item: ProgramOutcome) => {
+    const idx = programs.findIndex(
+      (existing) => existing.pid === item.pid && existing.started === item.started,
+    );
+    if (idx >= 0) programs[idx] = item;
+    else programs.push(item);
+  };
   let holdersStatus: LeftoversReport["holders"] = reading.status;
-  const endedOrGone = (program: ProgramOutcome) =>
-    program.outcome === "ended" || program.outcome === "gone" || program.outcome === "killed";
   if (input.holders?.ownedGroups?.length && endedHolders.length > 0) {
     const post = await findFolderHolders([], input.holders);
     if (post.status !== "checked") {
@@ -211,30 +216,18 @@ export async function sweepLeftovers(input: LeftoverSweep): Promise<LeftoversRep
           endHolder(holder, input.graceMs !== undefined ? { graceMs: input.graceMs } : {}),
         ),
       );
-      for (const item of lateEnded) {
-        if (!programs.some((existing) => existing.pid === item.pid && existing.started === item.started)) {
-          programs.push(item);
-        }
-      }
-      if (lateEnded.every(endedOrGone)) {
-        const finalCheck = await findFolderHolders([], input.holders);
-        if (finalCheck.status !== "checked") {
-          holdersStatus = finalCheck.status;
-        } else if (finalCheck.holders.length > 0) {
-          for (const holder of finalCheck.holders) {
-            if (
-              !programs.some(
-                (existing) => existing.pid === holder.pid && existing.started === holder.started,
-              )
-            ) {
-              programs.push({
-                pid: holder.pid,
-                started: holder.started,
-                name: holder.name,
-                outcome: "survived",
-              });
-            }
-          }
+      for (const item of lateEnded) upsertProgram(item);
+      const finalCheck = await findFolderHolders([], input.holders);
+      if (finalCheck.status !== "checked") {
+        holdersStatus = finalCheck.status;
+      } else {
+        for (const holder of finalCheck.holders) {
+          upsertProgram({
+            pid: holder.pid,
+            started: holder.started,
+            name: holder.name,
+            outcome: "survived",
+          });
         }
       }
     }
