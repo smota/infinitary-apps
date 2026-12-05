@@ -822,15 +822,21 @@ export class WorkspaceService {
     const oid = result.sha.toLowerCase();
     const snapshot = beforeKey ? await readRepoObjectStoreSnapshot(repo, oid, signal) : undefined;
     if (snapshot && snapshot.objectsKey === beforeKey && !signal?.aborted) {
-      if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
-      let known = this.verifiedCommits.get(repo);
-      if (!known || known.objectsKey !== snapshot.objectsKey) {
-        known = { objectsKey: snapshot.objectsKey, oids: new Map<string, boolean>() };
-        this.verifiedCommits.set(repo, known);
-      } else if (known.oids.size >= 20) {
-        known.oids.clear();
+      const packedVerified =
+        snapshot.looseExists ||
+        ((await resolveCommit(repo, `${oid}^{commit}`, signal)) === oid &&
+          (await readRepoObjectStoreKey(repo, signal)) === beforeKey);
+      if (packedVerified) {
+        if (this.verifiedCommits.size >= 500) this.verifiedCommits.clear();
+        let known = this.verifiedCommits.get(repo);
+        if (!known || known.objectsKey !== snapshot.objectsKey) {
+          known = { objectsKey: snapshot.objectsKey, oids: new Map<string, boolean>() };
+          this.verifiedCommits.set(repo, known);
+        } else if (known.oids.size >= 20) {
+          known.oids.clear();
+        }
+        known.oids.set(oid, snapshot.looseExists);
       }
-      known.oids.set(oid, snapshot.looseExists);
     }
     return result;
   }

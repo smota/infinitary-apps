@@ -133,6 +133,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       waitForWatchdogBarrier = async () => {
         await new Promise((resolve) => setTimeout(resolve, 30));
         const seenBefore = stalls.length;
+        const callStartMs = Date.now();
         function watchdogAckBarrier() {
           const holdUntil = performance.now() + 100;
           while (performance.now() < holdUntil) {
@@ -146,7 +147,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
             () => {
               ackLine = stalls
                 .slice(seenBefore)
-                .find((line) => line.frames.some((frame) => frame.name === "watchdogAckBarrier"));
+                .find(
+                  (line) =>
+                    Date.parse(line.at) >= callStartMs - 20 &&
+                    line.wallMs >= 80 &&
+                    line.frames.some((frame) => frame.name === "watchdogAckBarrier"),
+                );
               return ackLine !== undefined;
             },
             { timeout: 5_000, interval: 20 },
@@ -261,6 +267,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
     // by 60 ms so advancing prematurely would fail `stalledSettledBeforeHealthy`.
     const realRunGit = gitProcess.runGitProcess;
     let enableStall = false;
+    let expiredAttemptAborted = false;
+    let inSlowRetry = false;
     let stalledActive = false;
     let stalledAborted = false;
     let stalledSettledBeforeHealthy = false;
@@ -270,11 +278,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
     vi.spyOn(gitProcess, "runGitProcess").mockImplementation((file, args, options) => {
       const targetIndex = args.indexOf("-C");
       const targetDir = targetIndex >= 0 ? args[targetIndex + 1] : undefined;
+      if (targetDir === stalled.path && expiredAttemptAborted && !inSlowRetry) {
+        stalledSpawnsAfterAbort += 1;
+      }
       if (enableStall && targetDir === stalled.path && args.includes("ls-tree")) {
         stalledLsTreeAttempts += 1;
         if (stalledLsTreeAttempts === 1) {
           if (options.signal?.aborted) {
-            stalledSpawnsAfterAbort += 1;
             return Promise.reject(new Error("aborted"));
           }
           stalledActive = true;
@@ -282,6 +292,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
             options.signal?.addEventListener(
               "abort",
               () => {
+                expiredAttemptAborted = true;
                 stalledAborted = true;
                 setTimeout(() => {
                   stalledActive = false;
@@ -292,6 +303,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
             );
           });
         }
+        inSlowRetry = true;
       }
       return realRunGit(file, args, options);
     });
@@ -334,6 +346,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(stalledSpawnsAfterAbort).toBe(0);
     // While `healthy` ran, `stalled` kept its pre-timeout commit without partial writes.
     expect(stalledCommitAfterHealthy).toBe(initialStalledSha);
+    // Subsequent direct read on `healthy` works immediately after `stalled` timed out.
+    await reader.read(healthy.id, { fetch: false });
+    expect(scheduler.fileRules(healthy.id)[0]?.source?.commit).toBe(healthy.sha);
     // End-of-sweep slow retry completes `stalled` after `healthy`.
     await expect
       .poll(() => scheduler.fileRules(stalled.id)[0]?.source?.commit, {
@@ -341,6 +356,5 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(secondStalledSha);
-    expect(scheduler.fileRules(healthy.id)[0]?.source?.commit).toBe(healthy.sha);
   });
 });

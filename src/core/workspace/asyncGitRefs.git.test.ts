@@ -245,23 +245,25 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Empty [remote "origin"] section (no url =) is not a Git remote, so defer to Git.
-    const { clone: emptyRemote, sha: emptyRemoteSha } = await initRemoteAndClone("main");
+    // Empty [remote "origin"] followed by [core] ; comment with url = must not
+    // treat origin as configured; with distinct local and remote tips, local wins.
+    const { clone: emptyRemote, sha: remoteTip } = await initRemoteAndClone("main");
+    const localTip = await commitFile(emptyRemote, "local-tip.txt", "local\n", "local tip");
     writeFileSync(
       join(emptyRemote, ".git", "config"),
-      '[core]\n\tbare = false\n[remote "origin"]\n',
+      '[remote "origin"]\n[core] ; comment\n\turl = https://example.com/repo.git\n',
     );
     await workspace.dispatchBase(emptyRemote, "origin", { fetch: false });
-    const emptySnap = await readRepoObjectStoreSnapshot(emptyRemote, emptyRemoteSha);
+    const emptySnap = await readRepoObjectStoreSnapshot(emptyRemote, remoteTip);
     if (!emptySnap) throw new Error("Expected object store snapshot");
     expect(
       await tryResolveDispatchBaseFast(emptyRemote, "origin", {
         objectsKey: emptySnap.objectsKey,
-        oids: new Map([[emptyRemoteSha, emptySnap.looseExists]]),
+        oids: new Map([[remoteTip, emptySnap.looseExists]]),
       }),
     ).toBeUndefined();
     expect(await workspace.dispatchBase(emptyRemote, "origin", { fetch: false })).toEqual({
-      sha: emptyRemoteSha,
+      sha: localTip,
       ref: "main",
       fetch: "none",
     });

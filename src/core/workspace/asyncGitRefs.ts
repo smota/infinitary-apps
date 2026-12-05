@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { DispatchBase } from "./workspaceService";
 
 const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
+const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/;
 const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
@@ -172,8 +172,9 @@ function parseRemoteNames(config: string): Set<string> | undefined {
   const names = new Set<string>();
   let currentRemote: string | undefined;
   for (const line of config.split(/\r?\n/)) {
-    const header = line.match(SECTION_HEADER_PATTERN);
-    if (header) {
+    if (line.trimStart().startsWith("[")) {
+      const header = line.match(SECTION_HEADER_PATTERN);
+      if (!header) return undefined;
       const inner = header[1]?.trim() ?? "";
       const remoteMatch = inner.match(REMOTE_SECTION_HEADER_PATTERN);
       if (remoteMatch) {
