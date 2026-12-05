@@ -190,7 +190,9 @@ export class JobManager {
     const bash = gitBash ? "/usr/bin/bash" : "/bin/bash";
     const shell = [
       "-c",
-      windows ? 'IFS= read -r _ <&0; exec "$@" 2>&1 </dev/null' : 'exec "$@" 2>&1',
+      windows
+        ? 'IFS= read -r gate <&0; [ "$gate" = go ] || exit 125; exec "$@" 2>&1 </dev/null'
+        : 'exec "$@" 2>&1',
       "sh",
       bash,
       "-c",
@@ -236,15 +238,22 @@ export class JobManager {
         // Detached, the shell leads a group numbered after it, which a program
         // it starts in the background stays in after the shell ends. On
         // Windows the shell leads a job instead, numbered after it the same way.
+        // Wait for leadOwn to verify job ownership (including any launcher child
+        // blocked on stdin) before releasing the payload with a positive token.
         leading = windowsJobs
           .leadOwn(pid)
           .then((result) => {
-            if (!result) return;
+            if (!result?.adopted) {
+              child.stdin?.end();
+              return;
+            }
             shellEnded = this.options.shellGroups?.add(pid, input.ownerId, result.started);
             if (childExited) shellEnded?.();
+            child.stdin?.end("go\n");
           })
-          .catch(() => {});
-        child.stdin?.end();
+          .catch(() => {
+            child.stdin?.end();
+          });
       } else {
         shellEnded = this.options.shellGroups?.add(pid, input.ownerId);
       }

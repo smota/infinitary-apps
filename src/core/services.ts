@@ -823,7 +823,7 @@ export async function createServices(
   });
   // What a closed task left running on this Mac stops at its close, before
   // its working copy and temporary folder go (docs/leftover-programs.md).
-  const leftoverPrograms = leftoverProgramsAt(paths.crewmatesDir, placed.keptJobs, tasks);
+  const leftoverPrograms = leftoverProgramsAt(paths.crewmatesDir, placed.keptJobs, tasks, shellGroups);
   const leftBehind = leftoverPrograms.leftBehind(() => loadLine.snapshot().runs);
   // Where the captain's input comes from, for a crewmate's card that needs
   // them at a named computer (docs/devices.md, "Where the captain is").

@@ -24,6 +24,7 @@ export type ShellGroup = { owner: string; shellEnded: boolean; started?: string 
 export class ShellGroups {
   private readonly groups = new Map<number, ShellGroup>();
   private readonly owners = new Map<string, Set<number>>();
+  private readonly closed = new Map<string, Array<{ group: number; started?: string }>>();
 
   /** `open` says whether an owner's task is still open; absent, every owner's is. */
   constructor(private readonly open: (owner: string) => boolean = () => true) {}
@@ -52,6 +53,33 @@ export class ShellGroups {
   forgetClosed(owners: Iterable<string>): void {
     for (const owner of owners) {
       if (this.open(owner)) continue;
+      const kept = this.closed.get(owner) ?? [];
+      for (const group of this.owners.get(owner) ?? []) {
+        const entry = this.groups.get(group);
+        if (entry) kept.push({ group, ...(entry.started ? { started: entry.started } : {}) });
+        this.groups.delete(group);
+      }
+      if (kept.length > 0) this.closed.set(owner, kept);
+      this.owners.delete(owner);
+    }
+  }
+
+  /** Birth-verified job/group associations retained for a closed task's leftover sweep. */
+  jobsForClose(owner: string): Array<{ group: number; started?: string }> {
+    const retained = [...(this.closed.get(owner) ?? [])];
+    if (!this.open(owner)) {
+      for (const group of this.owners.get(owner) ?? []) {
+        const entry = this.groups.get(group);
+        if (entry) retained.push({ group, ...(entry.started ? { started: entry.started } : {}) });
+      }
+    }
+    return retained;
+  }
+
+  /** Releases retained job/group associations once the task's leftover sweep has checked them. */
+  releaseClosedJobs(owner: string): void {
+    this.closed.delete(owner);
+    if (!this.open(owner)) {
       for (const group of this.owners.get(owner) ?? []) this.groups.delete(group);
       this.owners.delete(owner);
     }

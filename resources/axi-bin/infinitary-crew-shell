@@ -48,11 +48,13 @@ case $port in
       # answers once it has read the process table, which it gives up on
       # after 5 s (RESOURCE_READ_TIMEOUT_MS); this waits twice that for an
       # app that does not answer, then runs the command anyway.
-      "$curl" -q --silent --noproxy '*' --max-time 10 --output /dev/null \
+      if ! "$curl" -q --fail --silent --noproxy '*' --max-time 10 --output /dev/null \
         -H @"$key" \
         --data-urlencode "tool=infinitary-crew-shell" \
         --data-urlencode "pid=$pid" \
-        "http://$address/run" 2>/dev/null
+        "http://$address/run" 2>/dev/null; then
+        [ -n "$windows" ] && exit 1
+      fi
     fi
     ;;
 esac

@@ -147,6 +147,11 @@ export type HolderOptions = {
    * before it, such as a terminal opened in the folder, is not its leftover.
    */
   startedAt?: number;
+  /**
+   * Birth-verified job/group associations owned by this closed task, so
+   * programs launched by it remain in cleanup even outside its folders.
+   */
+  ownedGroups?: readonly { group: number; started?: string }[];
 };
 
 /**
@@ -161,25 +166,60 @@ export async function findFolderHolders(
   if (platform !== "darwin" && platform !== "linux" && platform !== "win32")
     return { status: "unsupported" };
   const prefixes = await prefixesOf(folders);
-  if (prefixes.length === 0) return { status: "checked", holders: [] };
+  const ownedGroups = options.ownedGroups ?? [];
+  if (prefixes.length === 0 && ownedGroups.length === 0) return { status: "checked", holders: [] };
   const excluded = await prefixesOf(options.excludeFolders ?? []);
   // Windows names a holder from the table it lists, so it reads the table first.
-  const listed = platform === "win32" ? await readProcesses() : undefined;
+  const listed =
+    platform === "win32" && (prefixes.length > 0 || ownedGroups.length > 0)
+      ? await readProcesses()
+      : undefined;
   if (listed === null) return { status: "unreadable" };
   const named =
-    platform === "darwin"
-      ? await lsofHolders(prefixes, excluded)
-      : platform === "win32"
-        ? await windowsHolders(listed ?? [], prefixes, excluded)
-        : await procHolders(prefixes, excluded);
+    prefixes.length === 0
+      ? new Map<number, string>()
+      : platform === "darwin"
+        ? await lsofHolders(prefixes, excluded)
+        : platform === "win32"
+          ? await windowsHolders(listed ?? [], prefixes, excluded)
+          : await procHolders(prefixes, excluded);
   if (!named) return { status: "unreadable" };
-  if (named.size === 0) return { status: "checked", holders: [] };
   const rows = listed ?? (await readProcesses());
   if (!rows) return { status: "unreadable" };
+  const extraNames = new Map<number, string>();
+  if (ownedGroups.length > 0 && platform === "win32") {
+    const ownedPids = rows
+      .filter(
+        (row) =>
+          !named.has(row.pid) &&
+          !row.exited &&
+          row.pid > 1 &&
+          ownedGroups.some(
+            (g) => row.group === g.group && (!g.started || row.groupStarted === g.started),
+          ),
+      )
+      .map((row) => row.pid);
+    if (ownedPids.length > 0) {
+      const places = await readWindowsPlaces(ownedPids, true);
+      if (!places) return { status: "unreadable" };
+      for (const [pid, place] of places) {
+        if (place.started) {
+          const row = rows.find((r) => r.pid === pid);
+          if (!row || row.started !== place.started) continue;
+        }
+        const label = place.image ? programName(place.image) : undefined;
+        if (label) extraNames.set(pid, label);
+      }
+    }
+  }
+  if (named.size === 0 && ownedGroups.length === 0) return { status: "checked", holders: [] };
   const family = ownFamily(rows, options.appPid ?? process.pid, options.protectDescendants ?? true);
   const holders: FolderHolder[] = [];
   for (const row of rows) {
-    const name = named.get(row.pid);
+    const owned = ownedGroups.some(
+      (g) => row.group === g.group && (!g.started || row.groupStarted === g.started),
+    );
+    const name = named.get(row.pid) ?? (owned ? (extraNames.get(row.pid) ?? "program") : undefined);
     if (name === undefined || row.exited || row.pid <= 1) continue;
     if (family.has(row.pid) || options.ownedElsewhere?.(row)) continue;
     if (

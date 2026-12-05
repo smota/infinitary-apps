@@ -17,6 +17,7 @@ import { windowsBash } from "../pi/windowsBash";
 import { type DiskPauses, diskPausesAt } from "../placed/diskPauses";
 import { endHolder, findFolderHolders, type HolderOptions } from "../placed/folderHolders";
 import { processRoots } from "../placed/processRoots";
+import type { ShellGroups } from "../placed/shellGroups";
 import { hostPlatform } from "../platform";
 import { removeAll } from "../removeWhole";
 import type { TaskRecord } from "../storage/taskRecords";
@@ -248,7 +249,12 @@ export type PlacedTasksPart = {
  */
 export function placedLeftovers(
   tasks: PlacedTasksPart,
-  timing: { stopTimeMs?: number; graceMs?: number; pauses?: DiskPauses } = {},
+  timing: {
+    stopTimeMs?: number;
+    graceMs?: number;
+    pauses?: DiskPauses;
+    shellGroups?: Pick<ShellGroups, "jobsForClose" | "releaseClosedJobs">;
+  } = {},
 ): (
   task: string,
   close: {
@@ -257,9 +263,10 @@ export function placedLeftovers(
     keeps?: "keep" | "remove";
   },
 ) => Promise<LeftoversReport> {
-  return (task, { carriedTo, startedAt, keeps }) => {
+  return async (task, { carriedTo, startedAt, keeps }) => {
     const folders = tasks.folders(task);
-    return sweepLeftovers({
+    const ownedGroups = carriedTo ? [] : (timing.shellGroups?.jobsForClose(task) ?? []);
+    const report = await sweepLeftovers({
       taskFolder: folders.root,
       ...(timing.pauses
         ? { endDiskPauses: () => timing.pauses?.end(task, timing.graceMs) ?? Promise.resolve([]) }
@@ -271,6 +278,7 @@ export function placedLeftovers(
         : {}),
       holders: {
         ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(ownedGroups.length > 0 ? { ownedGroups } : {}),
         ownedElsewhere: ownedByOtherTask(
           task,
           (owner) => tasks.has(owner) && !tasks.state(owner).closed,
@@ -278,6 +286,8 @@ export function placedLeftovers(
       },
       ...timing,
     });
+    if (report.holders === "checked") timing.shellGroups?.releaseClosedJobs(task);
+    return report;
   };
 }
 
@@ -319,6 +329,7 @@ export type LeftoverProgramsOptions = {
   /** The home's record of the jobs closes kept running; at `<userData>/kept` when absent. */
   keptJobs?: KeptJobs;
   pauses?: DiskPauses;
+  shellGroups?: Pick<ShellGroups, "jobsForClose" | "releaseClosedJobs">;
   tasks: TasksPart;
   stopTimeMs?: number;
   graceMs?: number;
@@ -432,6 +443,7 @@ export class LeftoverPrograms {
             : []),
           join(taskFolder, TEMP_DIR_NAME),
         ];
+    const ownedGroups = handTo ? [] : (this.options.shellGroups?.jobsForClose(taskId) ?? []);
     const report = await sweepLeftovers({
       taskFolder,
       ...(this.options.pauses
@@ -445,6 +457,7 @@ export class LeftoverPrograms {
       keeps: keepsAtClose(record.closedReason),
       holders: {
         ...(record.startedAt !== null ? { startedAt: record.startedAt } : {}),
+        ...(ownedGroups.length > 0 ? { ownedGroups } : {}),
         ownedElsewhere: ownedByOtherTask(taskId, (owner) => {
           const other = tasks.get(owner);
           return other !== undefined && other.status !== "done" && other.status !== "dropped";
@@ -453,6 +466,7 @@ export class LeftoverPrograms {
       ...(this.options.stopTimeMs !== undefined ? { stopTimeMs: this.options.stopTimeMs } : {}),
       ...(this.options.graceMs !== undefined ? { graceMs: this.options.graceMs } : {}),
     });
+    if (report.holders === "checked") this.options.shellGroups?.releaseClosedJobs(taskId);
     noteLeftovers(tasks, taskId, report);
     // The line already names each kept job, so a record that cannot be written loses no word of it.
     try {
@@ -470,11 +484,13 @@ export function leftoverProgramsAt(
   crewmatesDir: string,
   keptJobs: KeptJobs,
   tasks: LeftoverProgramsOptions["tasks"],
+  shellGroups?: Pick<ShellGroups, "jobsForClose" | "releaseClosedJobs">,
 ): LeftoverPrograms {
   return new LeftoverPrograms({
     crewmatesDir,
     keptJobs,
     pauses: diskPausesAt(dirname(crewmatesDir)),
+    ...(shellGroups ? { shellGroups } : {}),
     tasks,
     log: (line) => console.warn(`[leftovers] ${line}`),
   });

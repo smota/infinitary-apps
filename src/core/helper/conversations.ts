@@ -21,6 +21,7 @@ import { protectedPlaces } from "../files/fileReach";
 import { ForgeSignInStore } from "../forge";
 import { captureLoginPath, hostEnv } from "../hostEnv";
 import { JobManager } from "../jobs/jobManager";
+import { ShellGroups } from "../placed/shellGroups";
 import { Ticker } from "../orchestrator/ticker";
 import type { AccountVault } from "../pi/accountVault";
 import type { MediaProbe, TypefaceProbe } from "../pi/cardImages";
@@ -274,11 +275,13 @@ export async function startConversations(options: {
   });
   copies.sweep();
   const tasks = new PlacedTasks(options.dataDir, copies.worktreesDir);
+  const shellGroups = new ShellGroups((owner) => tasks.has(owner) && !tasks.state(owner).closed);
   let host: SessionHost | undefined;
   const jobs = new JobManager({
     // Each job's row in its task's folder, so the next start can tell the
     // home of a job this run's end cuts off (`SessionHost`).
     rows: tasks.jobRowStore,
+    shellGroups,
     onChange: () => host?.jobsChanged(),
     onExit: (exit) => host?.jobExit(exit),
     now: ticker.now,
@@ -409,7 +412,7 @@ export async function startConversations(options: {
     claudeConfigDirs: claudeFolders.all,
     // What a closed task left running here stops before its folders go
     // (docs/leftover-programs.md, "On a computer that runs work").
-    leftovers: placedLeftovers(tasks, { pauses: diskPausesAt(options.dataDir) }),
+    leftovers: placedLeftovers(tasks, { pauses: diskPausesAt(options.dataDir), shellGroups }),
     ...(options.leftBehind ? { closing: options.leftBehind.sweep.bind(options.leftBehind) } : {}),
     log,
   });
