@@ -127,7 +127,7 @@ const GetProcessTimes=k32.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ 
 const IsWindowVisible=k.load('user32.dll').func('int __stdcall IsWindowVisible(void* window)');
 const window=GetConsoleWindow();
 const c=Buffer.alloc(8);
-GetProcessTimes(GetCurrentProcess(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8));
+if(!GetProcessTimes(GetCurrentProcess(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8))) throw new Error('GetProcessTimes failed');
 const started='win:'+c.readBigInt64LE(0).toString();
 require('node:fs').writeFileSync(process.argv[2], JSON.stringify({pid:process.pid, started, visible: window ? IsWindowVisible(window)!==0 : false}));
 setInterval(()=>{},1000);
@@ -144,6 +144,20 @@ setInterval(()=>{},1000);
 async function bundleStandInApp(dir: string): Promise<string> {
   const root = resolve(__dirname, "../../..");
   const entry = join(dir, "standInApp.ts");
+  const preGrandScript = join(dir, "preGrand.js");
+  const koffiForStandIn = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
+  writeFileSync(
+    preGrandScript,
+    `const koffi = require(${JSON.stringify(koffiForStandIn)});
+const k32 = koffi.load("kernel32.dll");
+const getCurrentProcess = k32.func("void* __stdcall GetCurrentProcess()");
+const getProcessTimes = k32.func("int32_t __stdcall GetProcessTimes(void* p, _Out_ void* c, _Out_ void* e, _Out_ void* k, _Out_ void* u)");
+const cb = Buffer.alloc(8);
+if (!getProcessTimes(getCurrentProcess(), cb, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) process.exit(1);
+console.log(process.pid + " win:" + cb.readBigInt64LE(0).toString());
+setInterval(() => {}, 1000);
+`,
+  );
   writeFileSync(
     entry,
     `import { spawn } from "node:child_process";
@@ -156,19 +170,20 @@ const jobs = new JobManager({ onExit: () => {} });
 const outcome = await jobs.run({ ownerId: "task", command: process.argv[2] ?? "", cwd: process.argv[3] ?? "." });
 const jobsCount = windowsJobs.members()?.size ?? 0;
 const table = await readProcesses();
-// Prove actual worker adoption (not kernel inheritance) on a descendant running before lead().
+const preGrandScript = ${JSON.stringify(preGrandScript)};
 let adoptedGrandchild = false;
-const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});console.log(c.pid);process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
 let preGrand = 0;
 let preGrandStarted = "";
 try {
-  preGrand = await new Promise((res, rej) => {
+  const preLine = await new Promise((res, rej) => {
     let out = "";
-    preChild.stdout.on("data", (d) => { out += d.toString(); if (out.includes("\\n")) res(Number(out.trim())); });
+    preChild.stdout.on("data", (d) => { out += d.toString(); if (out.includes("\\n")) res(out.trim()); });
     preChild.once("exit", (c) => rej(new Error("preChild exited " + c)));
   });
-  const preTable = await readProcesses();
-  preGrandStarted = preTable?.find((r) => r.pid === preGrand)?.started ?? "";
+  const [prePidStr, preBirth] = preLine.split(" ");
+  preGrand = Number(prePidStr);
+  preGrandStarted = preBirth ?? "";
   const preStarted = await windowsJobs.lead(preChild.pid);
   const exited = once(preChild, "exit");
   preChild.stdin.end();
@@ -319,17 +334,20 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const server = await listen();
     const koffiPath = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
     const { child, first } = start(
-      `const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const gp=k.func('void* __stdcall GetCurrentProcess()');const pt=k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)');const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8));console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
+      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8)))process.exit(1);console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
     );
     const leaderExited = once(child, "exit").catch(() => undefined);
-    const [grandRaw, grandchildBirth] = (await first).split(" ");
-    const grandchild = Number(grandRaw);
-    expect(grandchild).toBeGreaterThan(0);
-    expect(grandchildBirth).toMatch(/^win:\d+$/);
     const leader = child.pid ?? 0;
     const restarted = new WindowsJobs();
+    let grandchild = 0;
+    let grandchildBirth = "";
     let started: string | undefined;
     try {
+      const [grandRaw, grandBirth] = (await first).split(" ");
+      grandchild = Number(grandRaw);
+      grandchildBirth = grandBirth ?? "";
+      expect(grandchild).toBeGreaterThan(0);
+      expect(grandchildBirth).toMatch(/^win:\d+$/);
       started = await windowsJobs.lead(leader);
       expect(started).toMatch(/^win:\d+$/);
       child.stdin?.end();
@@ -337,7 +355,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
-      if (grandchildBirth) terminateWindowsRun(grandchild, grandchildBirth);
+      if (grandchild > 0 && grandchildBirth) terminateWindowsRun(grandchild, grandchildBirth);
       if (child.exitCode === null && child.signalCode === null) {
         try {
           child.kill();

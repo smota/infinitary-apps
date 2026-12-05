@@ -654,15 +654,16 @@ export class LoadLine {
     if (this.left.has(`${row.pid}:${row.started}`)) throw new Error(CALLER_GONE);
     const byPid = new Map(rows?.map((row) => [row.pid, row]));
     // Only a leader with no parent the system can name takes the caller the wrapper names.
-    const named =
+    const namedPid =
       row.parent === 0 && Number.isSafeInteger(input.caller) && (input.caller ?? 0) > 0
-        ? byPid.get(input.caller ?? 0)
+        ? (input.caller ?? 0)
         : undefined;
+    const named = namedPid !== undefined ? byPid.get(namedPid) : undefined;
     const parentRow = row.parent === ADOPTER_PID ? undefined : (byPid.get(row.parent) ?? named);
     let caller: { pid: number; started: string } | undefined;
-    let callerEnded = false;
+    let callerEnded = namedPid !== undefined && !named;
     if (parentRow && !parentRow.exited) {
-      if (awaitedLead && hostPlatform() === "win32") {
+      if (hostPlatform() === "win32") {
         const holds = windowsRunHolds(parentRow.pid, parentRow.started);
         if (holds === false) {
           callerEnded = true;
@@ -680,7 +681,7 @@ export class LoadLine {
         existing.demand.memoryBytes !== demand.memoryBytes
       )
         throw new Error("This process group already declared a different hold.");
-      if (callerEnded || this.callerGone(existing, byPid)) {
+      if (existing.state === "waiting" && (callerEnded || this.callerGone(existing, byPid))) {
         this.left.add(`${row.pid}:${row.started}`);
         this.commit(
           this.held.filter((held) => held.id !== existing.id),

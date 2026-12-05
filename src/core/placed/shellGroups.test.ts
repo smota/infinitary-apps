@@ -201,9 +201,9 @@ describe("a Claude crewmate's shell on Windows", () => {
       platform: "win32",
       read: async () => winRows(11208),
       jobs: {
-        lead: (pid, started) => {
+        leadOwn: async (pid, started) => {
           asked.push([pid, started ?? ""]);
-          return started;
+          return started ? { started, adopted: true } : undefined;
         },
       },
     });
@@ -222,7 +222,7 @@ describe("a Claude crewmate's shell on Windows", () => {
       appPid: WIN_APP,
       platform: "win32",
       read: async () => winRows(11208),
-      jobs: { lead: (_pid, started) => started },
+      jobs: { leadOwn: async (_pid, started) => (started ? { started, adopted: true } : undefined) },
     });
     const shells = (group: number) => groups.of(group);
     // The crew shell ended; Windows gave its number to a program its command
@@ -259,9 +259,6 @@ describe("a Claude crewmate's shell on Windows", () => {
         return rows;
       },
       jobs: {
-        lead: () => {
-          throw new Error("expected leadOwn");
-        },
         leadOwn: async (_pid, started, table) => {
           receivedRows = table;
           return started ? { started, adopted: true } : undefined;
@@ -280,7 +277,6 @@ describe("a Claude crewmate's shell on Windows", () => {
       platform: "win32",
       read: async () => winRows(11208),
       jobs: {
-        lead: () => undefined,
         leadOwn: async (_pid, started) => (started ? { started, adopted: false } : undefined),
       },
     });
@@ -302,9 +298,9 @@ describe("a Claude crewmate's shell on Windows", () => {
         platform: "win32",
         read: async () => winRows(7720),
         jobs: {
-          lead: (_pid, started) => {
+          leadOwn: async (_pid, started) => {
             asked += 1;
-            return started;
+            return started ? { started, adopted: true } : undefined;
           },
         },
       }),
@@ -317,7 +313,7 @@ describe("a Claude crewmate's shell on Windows", () => {
         appPid: WIN_APP,
         platform: "win32",
         read: async () => winRows(11208),
-        jobs: { lead: () => undefined },
+        jobs: { leadOwn: async () => undefined },
       }),
     ).toBe(false);
     expect(groups.of(WIN_SHELL)).toBeUndefined();

@@ -1,7 +1,7 @@
 import { hostPlatform } from "../platform";
 import { TaskService } from "../tasks/taskService";
 import { descendsFrom, type ProcessReading, readProcesses } from "./processResources";
-import { windowsJobs } from "./windowsProcesses";
+import { readWindowsTable, windowsJobs } from "./windowsProcesses";
 
 /**
  * A crewmate shell's own process group (docs/axi-commands.md, "Never the
@@ -98,12 +98,7 @@ export async function claimShellGroup(
     read?: () => Promise<ProcessReading[] | null>;
     platform?: NodeJS.Platform;
     jobs?: {
-      lead: (
-        pid: number,
-        started?: string,
-        rows?: readonly ProcessReading[],
-      ) => Promise<string | undefined> | string | undefined;
-      leadOwn?: (
+      leadOwn: (
         pid: number,
         started?: string,
         rows?: readonly ProcessReading[],
@@ -111,23 +106,17 @@ export async function claimShellGroup(
     };
   } = {},
 ): Promise<boolean> {
-  const rows = await (options.read ?? readProcesses)();
+  const platform = options.platform ?? hostPlatform();
+  const rows = await (options.read ?? (platform === "win32" ? readWindowsTable : readProcesses))();
   if (!rows) return false;
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const row = byPid.get(pid);
   if (!row || row.exited) return false;
-  if ((options.platform ?? hostPlatform()) === "win32") {
+  if (platform === "win32") {
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
-    const targetJobs = options.jobs ?? windowsJobs;
-    if (targetJobs.leadOwn) {
-      const result = await targetJobs.leadOwn(pid, row.started, rows);
-      if (!result) return false;
-      groups.add(pid, owner, result.started);
-      return true;
-    }
-    const started = await targetJobs.lead(pid, row.started, rows);
-    if (!started) return false;
-    groups.add(pid, owner, started);
+    const result = await (options.jobs ?? windowsJobs).leadOwn(pid, row.started, rows);
+    if (!result) return false;
+    groups.add(pid, owner, result.started);
     return true;
   }
   const leader = row.group === pid ? row : byPid.get(row.parent);

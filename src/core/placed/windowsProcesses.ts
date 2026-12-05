@@ -30,6 +30,9 @@ const PROCESS_TERMINATE = 0x0001;
 const PROCESS_SET_QUOTA = 0x0100;
 const PROCESS_SUSPEND_RESUME = 0x0800;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const SYNCHRONIZE = 0x0010_0000;
+const WAIT_TIMEOUT = 258;
+const WAIT_OBJECT_0 = 0;
 /** `JOB_OBJECT_QUERY | JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_SET_ATTRIBUTES`. */
 const JOB_ACCESS = 0x0004 | 0x0001 | 0x0010;
 /** `JobObjectBasicProcessIdList`. */
@@ -126,7 +129,7 @@ type Native = {
     kernel: Buffer,
     user: Buffer,
   ) => number;
-  exitCodeProcess: (process: Handle, exitCode: number[]) => number;
+  waitForSingleObject: (handle: Handle, milliseconds: number) => number;
   closeHandle: (handle: Handle) => number;
   terminateProcess: (process: Handle, exitCode: number) => number;
   systemTimeAsFileTime: (filetime: Buffer) => void;
@@ -156,8 +159,8 @@ function system(): Native {
     processTimes: kernel32.func(
       "int32_t __stdcall GetProcessTimes(void *process, _Out_ void *created, _Out_ void *exited, _Out_ void *kernel, _Out_ void *user)",
     ),
-    exitCodeProcess: kernel32.func(
-      "int32_t __stdcall GetExitCodeProcess(void *process, _Out_ uint32_t *exitCode)",
+    waitForSingleObject: kernel32.func(
+      "uint32_t __stdcall WaitForSingleObject(void *handle, uint32_t milliseconds)",
     ),
     closeHandle: kernel32.func("int32_t __stdcall CloseHandle(void *handle)"),
     terminateProcess: kernel32.func(
@@ -283,18 +286,28 @@ export function ownWindowsBirth(): string | null {
  * once another program holds the number, null where Windows would not open
  * it or read its birth, as for a number no program holds any more.
  */
+/**
+ * Whether the program under `pid` is still the live one born at `birth`:
+ * false once another program holds the number or the handle is signaled
+ * (ended), null where Windows would not open or wait on it.
+ */
 export function windowsRunHolds(pid: number, birth: string): boolean | null {
   try {
     const native = system();
-    const process = native.openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    const process = native.openProcess(
+      PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+      0,
+      pid,
+    );
     if (!process) return null;
     try {
       const born = birthOf(process);
       if (born === undefined) return null;
       if (born !== birth) return false;
-      const code = [0];
-      if (!native.exitCodeProcess(process, code)) return null;
-      return code[0] === 259;
+      const waited = native.waitForSingleObject(process, 0);
+      if (waited === WAIT_TIMEOUT) return true;
+      if (waited === WAIT_OBJECT_0) return false;
+      return null;
     } finally {
       native.closeHandle(process);
     }
@@ -654,6 +667,7 @@ export class WindowsJobs {
         if (pids.length === 0) {
           system().closeHandle(handle);
           this.jobs.delete(leader);
+          this.registryVersion += 1;
         } else lists.set(leader, pids);
       }
     } catch {
