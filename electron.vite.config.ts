@@ -95,6 +95,8 @@ export default defineConfig({
           // The process one file the files command copies is set aside in, so
           // its handle's close never drops the app's own locks (src/core/files/).
           setAsideProcess: resolve(__dirname, "src/core/files/setAsideProcess.ts"),
+          // The Windows background Git runner (src/core/workspace/gitProcessEntry.ts).
+          gitProcess: resolve(__dirname, "src/core/workspace/gitProcessEntry.ts"),
         },
       },
     },

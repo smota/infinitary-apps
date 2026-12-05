@@ -1179,6 +1179,7 @@ export async function startApp(
         programProcessPath: join(mainDir, "programProcess.js"),
         panelProcessPath: join(mainDir, "panelProcess.js"),
         setAsideProcessPath: join(mainDir, "setAsideProcess.js"),
+        gitProcessPath: join(mainDir, "gitProcess.js"),
         ...(desktop.closeToIcon ? { openWindow: () => reopen() } : {}),
       });
       // Voice models live in the data folder, which the window beside a run reads too.

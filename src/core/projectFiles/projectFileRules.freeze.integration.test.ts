@@ -1227,7 +1227,13 @@ describe("ProjectFileRules minute-pass stalls", () => {
         repo.sha,
       );
 
-      // Refused containment must surface as a typed GitWorkerFailureError and never an ordinary Error.
+      // Refused containment must surface as a typed GitWorkerFailureError, never an ordinary Error,
+      // and must never launch Git.
+      await gitProcess.terminateGitWorkerForTest();
+      let admissionCanaryLaunches = 0;
+      gitProcess.setGitProcessLaunchObserver(() => {
+        admissionCanaryLaunches += 1;
+      });
       gitProcess.setGitWorkerFailContainmentForTest(true);
       try {
         await expect(
@@ -1240,12 +1246,15 @@ describe("ProjectFileRules minute-pass stalls", () => {
               }),
           ),
         ).rejects.toSatisfy((err: unknown) => gitProcess.isGitWorkerFailure(err));
+        expect(admissionCanaryLaunches).toBe(0);
       } finally {
         gitProcess.setGitWorkerFailContainmentForTest(false);
+        gitProcess.setGitProcessLaunchObserver(undefined);
       }
 
-      // Overlap in-flight work with worker termination and immediate replacement work with launch
-      // observation disabled so production job containment is exercised.
+      // Unexpected loss of the runner itself (without calling `terminateGitWorkerForTest`)
+      // must settle in-flight work with GitWorkerFailureError, reap contained children via the
+      // job object with launch observation disabled, and recover on a fresh runner.
       gitProcess.setGitProcessLaunchObserver(undefined);
       const victimDir = scratchDir("infinitary-victim-pid-");
       const victimPidFile = join(victimDir, "pid.txt");
@@ -1289,7 +1298,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
         if (!victimReaped) writeFileSync(victimStopFile, "stop");
       });
       expect(isPidAlive(victimPid)).toBe(true);
-      const termination = gitProcess.terminateGitWorkerForTest();
+      await gitProcess.killGitRunnerProcessForTest();
+      await victimRejection;
       const replacement = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
@@ -1298,8 +1308,6 @@ describe("ProjectFileRules minute-pass stalls", () => {
             maxBuffer: 1024 * 1024,
           }),
       );
-      await termination;
-      await victimRejection;
       await expect.poll(() => isPidAlive(victimPid), { timeout: 5_000, interval: 20 }).toBe(false);
       victimReaped = true;
       expect((await replacement).trim()).toBe(repo.sha);

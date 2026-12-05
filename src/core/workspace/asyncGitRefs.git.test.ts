@@ -834,13 +834,23 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
         expect(fastResult).toBeUndefined();
       } finally {
         if (unblockTimer) clearTimeout(unblockTimer);
-        // If a regression blocked `open`, briefly open a writer to unblock any stranded reader.
+        // If a regression blocked `open`, synchronize a writer unblock and join `fastPromise` before cleanup.
         if (!settledBeforeWriter) {
-          const writer = await open(
-            packedPath,
-            constants.O_WRONLY | (constants.O_NONBLOCK ?? 0),
-          ).catch(() => undefined);
-          await writer?.close().catch(() => {});
+          for (let attempt = 0; attempt < 50 && !settledBeforeWriter; attempt += 1) {
+            const writer = await open(
+              packedPath,
+              constants.O_WRONLY | (constants.O_NONBLOCK ?? 0),
+            ).catch(() => undefined);
+            if (writer) {
+              await writer.close().catch(() => {});
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          await Promise.race([
+            fastPromise.catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 1_000)),
+          ]);
         }
       }
     }
