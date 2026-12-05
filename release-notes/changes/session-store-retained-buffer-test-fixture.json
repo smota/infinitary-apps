@@ -1,0 +1,9 @@
+{
+  "entries": [],
+  "exclusions": [
+    {
+      "id": "session-store-retained-buffer-test-fixture",
+      "reason": "Internal: sizes the two SessionRecordStore retained-buffer test fixtures past Node 26's 65,600-byte shared allocation pool slab; nothing a person sees changes."
+    }
+  ]
+}

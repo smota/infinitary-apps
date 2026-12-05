@@ -121,12 +121,13 @@ describe("the Claude seat's transcript copy", () => {
 
   // INF-2392: the unfinished line was kept as a view of the whole read, so a
   // session's first read stayed alive for as long as its entries were held.
-  // Node copies a short line into its shared allocation pool, whose block is
-  // `Buffer.poolSize` bytes (64 KiB from Node 24.22, 8 KiB before), so the
-  // first read is larger than that block: only a view of it holds as much.
+  // Node copies a short line into its shared allocation pool, whose slab is
+  // `Buffer.poolSize` bytes (64 KiB from Node 24.22, 8 KiB before) plus
+  // internal overhead (65,600 bytes on Node 26), so the first read is sized
+  // past that slab: only a view of it holds as much.
   it("keeps only the unfinished line's own bytes between reads", () => {
     const { transcripts, source } = setup();
-    const filler = "x".repeat(Buffer.poolSize);
+    const filler = "x".repeat(Buffer.poolSize * 2);
     const written = `${line({ type: "user", uuid: "a", filler })}{"type":"assis`;
     writeFileSync(source, written);
     transcripts.mirror(SESSION, source);
@@ -229,9 +230,9 @@ describe("the Claude seat's transcript copy", () => {
 
     it("waits for the end of a line the client was still writing, keeping only its own bytes", async () => {
       const { transcripts, source } = setup();
-      // The first read is sized past Node's pool block, as in "keeps only the
+      // The first read is sized past Node's pool slab, as in "keeps only the
       // unfinished line's own bytes between reads" above.
-      const filler = "x".repeat(Buffer.poolSize);
+      const filler = "x".repeat(Buffer.poolSize * 2);
       const written = `${line({ type: "user", uuid: "u0", filler })}{"type":"assis`;
       writeFileSync(source, written);
       transcripts.mirror(SESSION, source);
