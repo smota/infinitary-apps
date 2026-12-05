@@ -613,6 +613,8 @@ export class LoadLine {
           `The outer run declared less than this run needs: it declared ${declared(parent.demand.cpu, parent.demand.memoryBytes)}, and this run declares ${declared(demand.cpu, demand.memoryBytes)}. Declare at least ${declared(Math.max(demand.cpu, parent.demand.cpu), Math.max(demand.memoryBytes, parent.demand.memoryBytes))} on the outer infinitary-load-axi run, the whole run's needs; nothing started.`,
         );
       }
+      if (hostPlatform() === "win32" && windowsRunHolds(row.pid, row.started) !== true)
+        throw new Error("The run's process is not running; nothing started.");
       return this.runOf(parent.id);
     }
     // Again with the group's birth stamp: the move may have been asked during the read.
@@ -644,9 +646,9 @@ export class LoadLine {
         throw new Error(
           `This run declares ${Math.ceil(demand.memoryBytes / MIB)} MiB of memory, more than this computer can ever give one run. Declare at most ${Math.floor(most / MIB)} MiB, its installed memory less the margin; nothing started.`,
         );
-      if (hostPlatform() === "win32" && windowsRunHolds(row.pid, row.started) !== true)
-        throw new Error("The run's process is not running; nothing started.");
     }
+    if (hostPlatform() === "win32" && windowsRunHolds(row.pid, row.started) !== true)
+      throw new Error("The run's process is not running; nothing started.");
     if (group !== row.pid)
       throw new Error(
         "The run must ask from its own process group through infinitary-load-axi run. Run the command again through it; on Windows a run that asked that way may have taken a number whose earlier group is still running, and its next start gets another.",

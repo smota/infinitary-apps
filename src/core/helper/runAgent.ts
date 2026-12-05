@@ -583,9 +583,10 @@ async function endAgentRun(context: RunAgentContext, run: RunInstance): Promise<
 }
 
 /**
- * Whether the run under `pid` is the one its record names: false once no
+ * Whether the run under `pid` is the live one its record names: false once no
  * program holds the number or, on Windows with the birth its record keeps,
- * another program does; null where Windows cannot open it or read its birth.
+ * another program holds it or its handle is signaled (ended); null where
+ * Windows cannot open it, read its birth, or wait on it.
  * A record without a birth, from an earlier version, and a Mac or Linux run
  * are read by their number alone. Only true lets a reader treat the run as
  * its own - to join beside it, stop it or ask it to end - while a wait for its

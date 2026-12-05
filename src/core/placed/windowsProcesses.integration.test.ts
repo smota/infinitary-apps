@@ -27,6 +27,7 @@ import {
   terminateWindowsRun,
   WindowsJobs,
   windowsJobs,
+  windowsRunHolds,
 } from "./windowsProcesses";
 import { WINDOWS_FFI_WORKER_SOURCE, WORKER_CONSTANTS } from "./windowsFfiSource";
 import { WindowsFfiWorkerClient, windowsFfiWorker } from "./windowsFfiWorker";
@@ -173,7 +174,7 @@ const jobsCount = windowsJobs.members()?.size ?? 0;
 const table = await readProcesses();
 const preGrandScript = ${JSON.stringify(preGrandScript)};
 let adoptedGrandchild = false;
-const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
 let preGrand = 0;
 let preGrandStarted = "";
 try {
@@ -192,7 +193,11 @@ try {
   const checkJobs = new WindowsJobs();
   adoptedGrandchild = Boolean(preStarted && checkJobs.adopt(preChild.pid, preStarted) && checkJobs.members()?.get(preChild.pid)?.includes(preGrand));
 } finally {
-  if (preGrand > 0 && preGrandStarted) terminateWindowsRun(preGrand, preGrandStarted);
+  if (preGrand > 0 && preGrandStarted) {
+    if (terminateWindowsRun(preGrand, preGrandStarted) === "refused") {
+      throw new Error("standInApp failed to terminate preGrand");
+    }
+  }
   try { preChild.kill(); } catch {}
 }
 console.log(JSON.stringify({
@@ -335,7 +340,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const server = await listen();
     const koffiPath = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
     const { child, first } = start(
-      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8)))process.exit(1);console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.stdout.once('data',d=>console.log(d.toString().trim()));process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
+      `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(`${connect(server.port)}const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');const c=Buffer.alloc(8);if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8)))process.exit(1);console.log(process.pid+' win:'+c.readBigInt64LE(0).toString());setInterval(()=>{},1000)`)}],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));`,
     );
     const leaderExited = once(child, "exit").catch(() => undefined);
     const leader = child.pid ?? 0;
@@ -356,7 +361,10 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(restarted.adopt(leader, started ?? "")).toBe(true);
       expect(restarted.members()?.get(leader)).toEqual([grandchild]);
     } finally {
-      if (grandchild > 0 && grandchildBirth) terminateWindowsRun(grandchild, grandchildBirth);
+      if (grandchild > 0 && grandchildBirth) {
+        expect(["sent", "gone"]).toContain(terminateWindowsRun(grandchild, grandchildBirth));
+        await expect.poll(() => windowsRunHolds(grandchild, grandchildBirth)).not.toBe(true);
+      }
       if (child.exitCode === null && child.signalCode === null) {
         try {
           child.kill();
@@ -556,7 +564,12 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
       await expect.poll(() => alive(left.pid), { timeout: 30_000 }).toBe(false);
     } finally {
-      if (left.started) terminateWindowsRun(left.pid, left.started);
+      if (left.started) {
+        if (alive(left.pid)) {
+          expect(["sent", "gone"]).toContain(terminateWindowsRun(left.pid, left.started));
+        }
+        await expect.poll(() => windowsRunHolds(left.pid, left.started)).not.toBe(true);
+      }
     }
   });
 

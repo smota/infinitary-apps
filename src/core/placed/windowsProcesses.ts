@@ -282,11 +282,6 @@ export function ownWindowsBirth(): string | null {
 }
 
 /**
- * Whether the program under `pid` is still the one born at `birth`: false
- * once another program holds the number, null where Windows would not open
- * it or read its birth, as for a number no program holds any more.
- */
-/**
  * Whether the program under `pid` is still the live one born at `birth`:
  * false once another program holds the number or the handle is signaled
  * (ended), null where Windows would not open or wait on it.
@@ -549,11 +544,11 @@ export class WindowsJobs {
       this.jobs.set(pid, {
         handle: job,
         started: leaderBirth,
-        adopted: true,
+        adopted: false,
         order,
         assignedAtFiletime,
       });
-      return { started: leaderBirth, adopted: true };
+      return { started: leaderBirth, adopted: false };
     }
     const adoption = (async () => {
       try {
