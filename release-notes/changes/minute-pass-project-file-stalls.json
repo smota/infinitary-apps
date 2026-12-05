@@ -5,8 +5,8 @@
       "kind": "fix",
       "area": "other",
       "title": "Fewer pauses on Windows during background repository checks",
-      "body": "Minute-pass checks of your repositories' project files now read default branches asynchronously and stagger checks across repositories, avoiding brief pauses on Windows.",
-      "noPicture": "The fix removes background pauses during repository checks; nothing on screen looks different.",
+      "body": "Minute-pass checks of your repositories' project files now stagger background work across repositories, read steady-state refs asynchronously on POSIX, and run Windows background Git checks in a worker thread, reducing pauses on Windows.",
+      "noPicture": "The fix reduces background pauses during minute-pass repository checks; nothing on screen looks different.",
       "provenance": { "origin": "change" }
     }
   ],

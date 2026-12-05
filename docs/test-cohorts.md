@@ -278,7 +278,7 @@ A file whose slowest test fits the 5 s default under the rule carries none.
 | `src/core/orchestrator/inPlaceWork.folders.test.ts` | real git in a project's folder, at the run's own priority | 60 s on each real-git describe, kept above the rule's 10 s (Mac slowest case 1.2 s) |
 | `src/core/orchestrator/intake.git.test.ts` | real git for settle facts, delivery overrides, typed results and branch_from, at the run's own priority | 5 s default; 60 s on branch_from, kept (Mac slowest case 0.6 s) |
 | `src/core/orchestrator/repositoryMoves.git.test.ts` | real git for a started task moving to another repository of its project, at the run's own priority | 5 s default (Mac slowest case 0.9 s) |
-| `src/core/projectFiles/projectFileRules.freeze.integration.test.ts` | real git for staggered minute-pass project-file checks and timeout cancellation under `FreezeRecorder` (quiet-host timing and frame capture graded when `INFINITARY_PERF_BUDGETS=1`) | 30 s default |
+| `src/core/projectFiles/projectFileRules.freeze.integration.test.ts` | real git for staggered minute-pass project-file checks (POSIX zero-spawn steady state; Windows background Git worker) and timeout cancellation under `FreezeRecorder` (quiet-host timing and frame capture graded when `INFINITARY_PERF_BUDGETS=1`) | 30 s default |
 | `src/core/projectFiles/projectFileSettings.git.test.ts` | real git for a repository's own settings file read into the registry, over seeded sequences of commits | 5 s default; the seeded sequences test is 50 s (Mac fastest 9.0 s) |
 | `src/core/orchestrator/reviews.tier.test.ts` | real git in scratch projects for the reviewed tier, at the run's own priority | 5 s default (Mac slowest case 0.6 s) |
 | `src/core/orchestrator/settleOwners.autonomy.test.ts` | real git in the kept merge fixture's project folder, at the run's own priority | 5 s default (Mac slowest case 0.4 s) |
@@ -371,7 +371,7 @@ A file whose slowest test fits the 5 s default under the rule carries none.
 | `tests/mockClaudeClient.test.ts` | the e2e Claude stub and a recording client, a shell | 5 s default |
 | `src/core/personal/sequencesSkill.test.ts` | real git, at the run's own priority | 5 s default |
 | `src/core/personal/liveWorkspace.test.ts` | real git, at the run's own priority | 5 s default |
-| `src/core/workspace/asyncGitRefs.git.test.ts` | real git for `dispatchBase({ fetch: false })` fast-path parity, reftable (`--ref-format=reftable` probed on the fixture's git; required on `INFINITARY_PERF_BUDGETS=1` Windows proof), and invalid-ref fallback checks | 30 s default |
+| `src/core/workspace/asyncGitRefs.git.test.ts` | real git for `dispatchBase({ fetch: false })` parity (POSIX fast-path zero-spawn reads; Windows native Git deferral), reftable (`--ref-format=reftable` probed on the fixture's git; required on `INFINITARY_PERF_BUDGETS=1` Windows proof), and invalid-ref fallback checks | 30 s default |
 | `src/core/workspace/git.test.ts` | the app's own git and a stand-in, its launcher built with the C compiler, a shell | 5 s default |
 | `src/main/host/linuxSecretCustody.thread.test.ts` | actual native worker identity through libc, with no credential-store access | 5 s default |
 | `src/core/utilityQos.test.ts` | taskpolicy children | 5 s default |

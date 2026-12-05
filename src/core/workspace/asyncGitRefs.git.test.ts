@@ -67,7 +67,7 @@ async function probeReftableSupport(): Promise<boolean> {
 }
 
 describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
-  it("resolves origin/HEAD, chained symrefs, loose refs, and packed-refs with zero git spawns on steady-state reads", async () => {
+  it("resolves origin/HEAD, chained symrefs, loose refs, and packed-refs (zero git spawns on POSIX steady state)", async () => {
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-app-")));
     const { clone, sha } = await initRemoteAndClone("trunk");
     const spawnSpy = vi.spyOn(gitProcess, "runGitProcess");
@@ -157,7 +157,7 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     expect(repackSpy).toHaveBeenCalled();
   });
 
-  it("matches native git on main/master fallback and worktrees with zero git spawns", async () => {
+  it("matches native git on main/master fallback and worktrees (zero git spawns on POSIX)", async () => {
     const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-app-")));
     const { clone, sha } = await initRemoteAndClone("master");
     await git(clone, ["remote", "set-head", "origin", "--delete"]);
@@ -442,5 +442,18 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/main",
       fetch: "none",
     });
+  });
+
+  it("defers to native Git when a disposable checkout becomes unreadable or refused", async () => {
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-fast-refs-refuse-")));
+    const { clone, sha } = await initRemoteAndClone("main");
+    expect(await workspace.dispatchBase(clone, "origin", { fetch: false })).toEqual({
+      sha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    // Corrupt HEAD so native Git refuses the checkout; dispatchBase must fail rather than returning warmed state.
+    writeFileSync(join(clone, ".git", "HEAD"), "invalid-head-content\n");
+    await expect(workspace.dispatchBase(clone, "origin", { fetch: false })).rejects.toThrow();
   });
 });

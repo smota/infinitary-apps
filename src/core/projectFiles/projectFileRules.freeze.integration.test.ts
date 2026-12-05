@@ -787,15 +787,16 @@ describe("ProjectFileRules minute-pass stalls", () => {
       cmd: string;
       signal: AbortSignal | undefined;
       aborted: boolean;
+      inWorker: boolean | undefined;
       at: number;
     }> = [];
     let releasedAtSweepLaunch = false;
-    gitProcess.setGitProcessLaunchObserver((args, signal, timestampMs) => {
+    gitProcess.setGitProcessLaunchObserver((args, signal, timestampMs, inWorker) => {
       const cmd =
         args.find((a) => !a.startsWith("-") && a !== retryRepo.path && a !== sweepRepo.path) ??
         args[0] ??
         "";
-      launches.push({ cmd, signal, aborted: Boolean(signal?.aborted), at: timestampMs });
+      launches.push({ cmd, signal, aborted: Boolean(signal?.aborted), inWorker, at: timestampMs });
       if (!releasedAtSweepLaunch && signal === sweepSignal && cmd === "ls-tree") {
         releasedAtSweepLaunch = true;
         releaseRetry?.();
@@ -837,6 +838,11 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(launches.some((l) => l.signal === retrySignal)).toBe(true);
     expect(launches.some((l) => l.signal === sweepSignal)).toBe(true);
     expect(launches.every((l) => !l.aborted)).toBe(true);
+    expect(
+      launches.every((l) =>
+        process.platform === "win32" ? l.inWorker === true : l.inWorker === false,
+      ),
+    ).toBe(true);
     expect(launches.some((l) => l.signal === sweepSignal && l.cmd === "ls-tree")).toBe(true);
     expect(launches.some((l) => l.signal === sweepSignal && l.cmd === "cat-file")).toBe(true);
     expect(launches.some((l) => l.signal === sweepSignal && l.cmd === "rev-list")).toBe(true);
@@ -845,6 +851,67 @@ describe("ProjectFileRules minute-pass stalls", () => {
       const previous = launches[i - 1];
       if (!current || !previous) throw new Error("Expected launch timestamps");
       expect(current.at - previous.at).toBeGreaterThanOrEqual(40);
+    }
+  });
+
+  it("cancels queued and in-flight background worker Git launches while preserving abort causes", async () => {
+    const repo = await makeRepo(20, false);
+    const queuedAbort = new AbortController();
+    const queuedReason = new Error("queued-cancel");
+    const observed: Array<{ inWorker: boolean | undefined }> = [];
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      observed.push({ inWorker });
+    });
+    cleanups.push(() => gitProcess.setGitProcessLaunchObserver(undefined));
+
+    // Queued cancellation: abort immediately after `gate()` resolves and `postMessage` queues the run.
+    let releaseGate: (() => void) | undefined;
+    const gateEntered = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const queuedPromise = gitProcess.withBackgroundGitGate(
+      async () => {
+        releaseGate?.();
+      },
+      () =>
+        gitProcess.runGitProcess("git", ["-C", repo.path, "rev-parse", "HEAD"], {
+          env: process.env,
+          maxBuffer: 1024 * 1024,
+          signal: queuedAbort.signal,
+        }),
+    );
+    await gateEntered;
+    // Yield one microtask so `runGitInWindowsWorker` posts `{ id, cancelFlag }` to the worker before aborting.
+    await Promise.resolve();
+    queuedAbort.abort(queuedReason);
+    await expect(queuedPromise).rejects.toMatchObject({ name: "AbortError", cause: queuedReason });
+    expect(observed).toHaveLength(0);
+
+    // In-flight cancellation: wait until worker reports spawn, then abort with a distinct cause.
+    const inFlightAbort = new AbortController();
+    const inFlightReason = new Error("inflight-cancel");
+    let onSpawned: (() => void) | undefined;
+    const spawned = new Promise<void>((resolve) => {
+      onSpawned = resolve;
+    });
+    gitProcess.setGitProcessLaunchObserver((_args, _signal, _at, inWorker) => {
+      observed.push({ inWorker });
+      onSpawned?.();
+    });
+    const inFlight = gitProcess.withBackgroundGitGate(
+      async () => {},
+      () =>
+        gitProcess.runGitProcess("git", ["-C", repo.path, "log", "--all"], {
+          env: process.env,
+          maxBuffer: 1024 * 1024,
+          signal: inFlightAbort.signal,
+        }),
+    );
+    await spawned;
+    inFlightAbort.abort(inFlightReason);
+    await expect(inFlight).rejects.toMatchObject({ name: "AbortError", cause: inFlightReason });
+    if (process.platform === "win32") {
+      expect(observed.every((entry) => entry.inWorker === true)).toBe(true);
     }
   });
 });

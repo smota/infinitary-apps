@@ -5,7 +5,12 @@ import { hostPlatform } from "../platform";
 
 const backgroundGitGate = new AsyncLocalStorage<() => Promise<void>>();
 let launchObserver:
-  | ((args: readonly string[], signal: AbortSignal | undefined, timestampMs: number) => void)
+  | ((
+      args: readonly string[],
+      signal: AbortSignal | undefined,
+      timestampMs: number,
+      inWorker?: boolean,
+    ) => void)
   | undefined;
 
 /**
@@ -19,10 +24,15 @@ export function withBackgroundGitGate<T>(
   return backgroundGitGate.run(gate, fn);
 }
 
-/** Test-only hook observing `runGitProcess` launches after any pacing gate settles. */
+/** Test-only hook observing `runGitProcess` launches after any pacing gate and abort check. */
 export function setGitProcessLaunchObserver(
   observer:
-    | ((args: readonly string[], signal: AbortSignal | undefined, timestampMs: number) => void)
+    | ((
+        args: readonly string[],
+        signal: AbortSignal | undefined,
+        timestampMs: number,
+        inWorker?: boolean,
+      ) => void)
     | undefined,
 ): void {
   launchObserver = observer;
@@ -61,7 +71,7 @@ export async function runGitProcess(
     await gate();
   }
   const cmd = [file, ...args].join(" ");
-  if (hostPlatform() === "win32" && isMainThread) {
+  if (gate !== undefined && hostPlatform() === "win32" && isMainThread) {
     return runGitInWindowsWorker(file, args, cmd, {
       env: options.env,
       maxBuffer,
@@ -75,7 +85,7 @@ export async function runGitProcess(
       reject(Object.assign(abortError(signal), { cmd, stdout: "", stderr: "" }));
       return;
     }
-    launchObserver?.(args, signal, Date.now());
+    launchObserver?.(args, signal, Date.now(), false);
     const child = spawn(file, args, { env: options.env, detached: ownGroup });
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     const bytes = { stdout: 0, stderr: 0 };
@@ -148,7 +158,35 @@ function abortError(signal: AbortSignal): Error {
   });
 }
 
+function buildSubprocessError(
+  cmd: string,
+  stdout: string,
+  stderr: string,
+  failure: { name?: string; code?: string | number | null; message: string } | undefined,
+  code: number | null,
+  killed: boolean,
+  ended: NodeJS.Signals | null,
+): Error {
+  const base = failure
+    ? failure.name === "RangeError"
+      ? Object.assign(new RangeError(failure.message), { code: failure.code })
+      : Object.assign(new Error(failure.message), {
+          ...(failure.name ? { name: failure.name } : {}),
+          ...(failure.code !== undefined ? { code: failure.code } : {}),
+        })
+    : Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), { code });
+  return Object.assign(base, {
+    cmd,
+    stdout,
+    stderr,
+    ...(failure ? {} : { killed, signal: ended }),
+    ...(failure && killed ? { killed } : {}),
+    ...(failure && ended ? { signal: ended } : {}),
+  });
+}
+
 type WorkerReply =
+  | { launched: number; at: number }
   | { id: number; stdout: string }
   | {
       id: number;
@@ -173,8 +211,34 @@ parentPort.on("message", (msg) => {
     if (cancel) cancel();
     return;
   }
-  const { id, file, args, env, maxBuffer, timeoutMs } = msg;
-  const child = spawn(file, args, { env, detached: false });
+  const { id, file, args, env, maxBuffer, timeoutMs, cancelFlag, observeLaunch } = msg;
+  const isCancelled = () => cancelFlag && Atomics.load(cancelFlag, 0) !== 0;
+  if (isCancelled()) {
+    parentPort.postMessage({
+      id,
+      error: { name: "AbortError", code: "ABORT_ERR", message: "The operation was aborted", killed: false, signal: null, stdout: "", stderr: "" },
+    });
+    return;
+  }
+  let child;
+  try {
+    if (observeLaunch) parentPort.postMessage({ launched: id, at: Date.now() });
+    child = spawn(file, args, { env, detached: false });
+  } catch (caught) {
+    parentPort.postMessage({
+      id,
+      error: {
+        name: caught && caught.name,
+        code: caught && caught.code,
+        message: (caught && caught.message) || String(caught),
+        killed: false,
+        signal: null,
+        stdout: "",
+        stderr: "",
+      },
+    });
+    return;
+  }
   const output = { stdout: [], stderr: [] };
   const bytes = { stdout: 0, stderr: 0 };
   let failure;
@@ -236,62 +300,84 @@ parentPort.on("message", (msg) => {
 });
 `;
 
-let gitWorker: Worker | undefined;
-let nextWorkerId = 1;
-const pendingWorkerCalls = new Map<
-  number,
-  {
-    cmd: string;
-    signal?: AbortSignal;
-    onAbort?: () => void;
-    resolve: (stdout: string) => void;
-    reject: (error: Error) => void;
-  }
->();
+type PendingWorkerCall = {
+  args: readonly string[];
+  cmd: string;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  resolve: (stdout: string) => void;
+  reject: (error: Error) => void;
+};
 
-function ensureGitWorker(): Worker {
-  if (gitWorker) return gitWorker;
+type GitWorkerHandle = {
+  worker: Worker;
+  pending: Map<number, PendingWorkerCall>;
+};
+
+let currentGitWorker: GitWorkerHandle | undefined;
+let nextWorkerId = 1;
+
+function ensureGitWorker(): GitWorkerHandle {
+  if (currentGitWorker) return currentGitWorker;
   const worker = new Worker(GIT_WORKER_SOURCE, { eval: true });
+  const pending = new Map<number, PendingWorkerCall>();
+  const handle: GitWorkerHandle = { worker, pending };
   worker.unref();
   worker.on("message", (reply: WorkerReply) => {
-    const entry = pendingWorkerCalls.get(reply.id);
+    if ("launched" in reply) {
+      const entry = pending.get(reply.launched);
+      if (entry) launchObserver?.(entry.args, entry.signal, reply.at, true);
+      return;
+    }
+    const entry = pending.get(reply.id);
     if (!entry) return;
-    pendingWorkerCalls.delete(reply.id);
-    if (pendingWorkerCalls.size === 0) worker.unref();
+    pending.delete(reply.id);
+    if (pending.size === 0) worker.unref();
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
     if ("stdout" in reply) {
       entry.resolve(reply.stdout);
       return;
     }
-    const err = Object.assign(new Error(reply.error.message), {
-      ...(reply.error.name ? { name: reply.error.name } : {}),
-      code: reply.error.code,
-      killed: reply.error.killed,
-      signal: reply.error.signal,
-      cmd: entry.cmd,
-      stdout: reply.error.stdout,
-      stderr: reply.error.stderr,
-    });
-    entry.reject(err);
+    if (reply.error.name === "AbortError" && entry.signal) {
+      entry.reject(
+        Object.assign(abortError(entry.signal), {
+          cmd: entry.cmd,
+          stdout: reply.error.stdout,
+          stderr: reply.error.stderr,
+        }),
+      );
+      return;
+    }
+    entry.reject(
+      buildSubprocessError(
+        entry.cmd,
+        reply.error.stdout,
+        reply.error.stderr,
+        { name: reply.error.name, code: reply.error.code, message: reply.error.message },
+        typeof reply.error.code === "number" ? reply.error.code : null,
+        Boolean(reply.error.killed),
+        reply.error.signal ?? null,
+      ),
+    );
   });
   const failAll = (caught: Error) => {
-    if (gitWorker === worker) gitWorker = undefined;
-    for (const [id, entry] of pendingWorkerCalls) {
-      pendingWorkerCalls.delete(id);
+    if (currentGitWorker === handle) currentGitWorker = undefined;
+    for (const [id, entry] of pending) {
+      pending.delete(id);
       if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
       entry.reject(caught);
     }
   };
   worker.once("error", failAll);
   worker.once("exit", (code) => {
-    if (pendingWorkerCalls.size > 0) {
+    if (pending.size > 0) {
       failAll(new Error(`Git worker exited unexpectedly with code ${code}`));
-    } else if (gitWorker === worker) {
-      gitWorker = undefined;
+    } else if (currentGitWorker === handle) {
+      currentGitWorker = undefined;
     }
   });
-  gitWorker = worker;
-  return worker;
+  currentGitWorker = handle;
+  return handle;
 }
 
 function runGitInWindowsWorker(
@@ -311,15 +397,25 @@ function runGitInWindowsWorker(
       reject(Object.assign(abortError(signal), { cmd, stdout: "", stderr: "" }));
       return;
     }
-    launchObserver?.(args, signal, Date.now());
-    const worker = ensureGitWorker();
+    const handle = ensureGitWorker();
     const id = nextWorkerId++;
+    const cancelFlag = signal ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
     const onAbort = () => {
-      worker.postMessage({ cancel: id });
+      if (cancelFlag) Atomics.store(cancelFlag, 0, 1);
+      handle.worker.postMessage({ cancel: id });
     };
-    pendingWorkerCalls.set(id, { cmd, signal, onAbort, resolve, reject });
-    worker.ref();
+    handle.pending.set(id, { args, cmd, signal, onAbort, resolve, reject });
+    handle.worker.ref();
     signal?.addEventListener("abort", onAbort, { once: true });
-    worker.postMessage({ id, file, args: [...args], env, maxBuffer, timeoutMs });
+    handle.worker.postMessage({
+      id,
+      file,
+      args: [...args],
+      env,
+      maxBuffer,
+      timeoutMs,
+      cancelFlag,
+      observeLaunch: launchObserver !== undefined,
+    });
   });
 }
