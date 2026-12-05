@@ -104,6 +104,9 @@ export class ProjectFileRules {
   /** Each captain merge's landed commits, read once: a commit's history never changes. */
   private readonly landed = new Map<string, readonly string[]>();
   private unregister: (() => void) | undefined;
+  private staggerTimer: ReturnType<typeof setTimeout> | undefined;
+  private staggerPending = new Set<string>();
+  private staggerGeneration = 0;
 
   constructor(private readonly options: ProjectFileRulesOptions) {}
 
@@ -117,6 +120,7 @@ export class ProjectFileRules {
   stop(): void {
     this.unregister?.();
     this.unregister = undefined;
+    this.cancelStagger();
   }
 
   /**
@@ -131,7 +135,31 @@ export class ProjectFileRules {
       if (repoId && !here.has(repoId)) this.options.scheduler.retireFileRule(record.id);
     }
     for (const repoId of this.readings.keys()) if (!here.has(repoId)) this.readings.delete(repoId);
-    for (const repoId of here) void this.read(repoId, { fetch: false });
+    this.cancelStagger();
+    if (here.size === 0) return;
+    for (const repoId of here) this.staggerPending.add(repoId);
+    const generation = this.staggerGeneration;
+    const delayMs = here.size <= 1 ? 0 : Math.min(100, Math.floor(45_000 / here.size));
+    const step = (): void => {
+      if (generation !== this.staggerGeneration) return;
+      const next = this.staggerPending.values().next();
+      if (next.done) return;
+      this.staggerPending.delete(next.value);
+      void this.read(next.value, { fetch: false });
+      if (this.staggerPending.size > 0) {
+        this.staggerTimer = setTimeout(step, delayMs);
+      }
+    };
+    step();
+  }
+
+  private cancelStagger(): void {
+    this.staggerGeneration += 1;
+    this.staggerPending.clear();
+    if (this.staggerTimer !== undefined) {
+      clearTimeout(this.staggerTimer);
+      this.staggerTimer = undefined;
+    }
   }
 
   /**
@@ -198,6 +226,9 @@ export class ProjectFileRules {
    * have started before what the asker needs, such as a fetch or a click.
    */
   read(repoId: string, ask: { fetch: boolean }): Promise<void> {
+    if (this.staggerPending.delete(repoId) && this.staggerPending.size === 0) {
+      this.cancelStagger();
+    }
     const reading = this.readingOf(repoId);
     if (reading.running) {
       if (reading.again) {

@@ -18,6 +18,7 @@ import { hostEnv } from "../hostEnv";
 import type { AppPaths } from "../paths";
 import { projectFolderChanges } from "../projectFiles/readFolder";
 import { atUtilityQos } from "../utilityQos";
+import { tryResolveDispatchBaseFast } from "./asyncGitRefs";
 import {
   defaultBranchName,
   isAncestor,
@@ -800,6 +801,10 @@ export class WorkspaceService {
     remoteName = "origin",
     { fetch: fetchFirst = true }: { fetch?: boolean } = {},
   ): Promise<DispatchBase> {
+    if (!fetchFirst) {
+      const fast = await tryResolveDispatchBaseFast(repo, remoteName);
+      if (fast) return fast;
+    }
     const remotes = await git(repo, ["remote"]).catch(() => "");
     if (!remotes.split("\n").some((remote) => remote.trim() === remoteName)) {
       const name = await defaultBranchName(repo);
