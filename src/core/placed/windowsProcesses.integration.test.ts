@@ -945,16 +945,21 @@ process.exit(0);
     let connectedPid = 0;
     const owner = await listen((socket) => {
       sockets.add(socket);
-      socket.once("data", (chunk) => {
-        const parsed = Number(chunk.toString("utf8").trim());
-        if (Number.isSafeInteger(parsed) && parsed > 0) connectedPid = parsed;
+      let pidData = "";
+      socket.on("data", (chunk) => {
+        pidData += chunk.toString("utf8");
+        const newline = pidData.indexOf("\n");
+        if (newline >= 0) {
+          const parsed = Number(pidData.slice(0, newline).trim());
+          if (Number.isSafeInteger(parsed) && parsed > 0) connectedPid = parsed;
+        }
       });
       socket.on("close", () => sockets.delete(socket));
     });
     const script = join(dir, "detached.js");
     writeFileSync(
       script,
-      `const os = require("node:net").connect(${owner.port}, "127.0.0.1", () => { os.write(String(process.pid)); });
+      `const os = require("node:net").connect(${owner.port}, "127.0.0.1", () => { os.write(String(process.pid) + "\\n"); });
 os.on("end", () => process.exit(0));
 os.on("close", () => process.exit(0));
 os.on("error", () => process.exit(0));
@@ -970,11 +975,15 @@ setInterval(() => {}, 1000);
       { cwd: dir, stdio: "ignore", windowsHide: true },
     );
     children.push(launcher);
-    const [launcherCode] = await once(launcher, "exit");
-    expect(launcherCode).toBe(1);
-    await expect.poll(() => connectedPid, { timeout: 10_000 }).toBeGreaterThan(0);
-    expect(alive(connectedPid)).toBe(true);
-    const drained = await closeOwnerSockets(owner, sockets);
+    let drained = false;
+    try {
+      const [launcherCode] = await once(launcher, "exit");
+      expect(launcherCode).toBe(1);
+      await expect.poll(() => connectedPid, { timeout: 10_000 }).toBeGreaterThan(0);
+      expect(alive(connectedPid)).toBe(true);
+    } finally {
+      drained = await closeOwnerSockets(owner, sockets);
+    }
     expect(drained).toBe(true);
     await expect.poll(() => alive(connectedPid), { timeout: 10_000 }).toBe(false);
   });
