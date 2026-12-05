@@ -188,7 +188,14 @@ export class JobManager {
     }
     const sh = gitBash ?? "/bin/sh";
     const bash = gitBash ? "/usr/bin/bash" : "/bin/bash";
-    const shell = ["-c", 'exec "$@" 2>&1', "sh", bash, "-c", input.command];
+    const shell = [
+      "-c",
+      windows ? 'IFS= read -r _ <&0; exec "$@" 2>&1 </dev/null' : 'exec "$@" 2>&1',
+      "sh",
+      bash,
+      "-c",
+      input.command,
+    ];
     const command =
       this.options.belowUi === false ? { file: sh, args: shell } : atUtilityQos(sh, shell);
     const child = spawn(command.file, command.args, {
@@ -214,7 +221,10 @@ export class JobManager {
       // there (`killGroup`).
       detached: true,
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      // Job assignment inside leadOwn runs synchronously before the payload
+      // gate on stdin is released, so every process the command launches is
+      // born inside the job and survives intermediate-launcher exits.
+      stdio: [windows ? "pipe" : "ignore", "pipe", "pipe"],
     });
     let leading: Promise<void> | undefined;
     if (child.pid) {
@@ -234,6 +244,7 @@ export class JobManager {
             if (childExited) shellEnded?.();
           })
           .catch(() => {});
+        child.stdin?.end();
       } else {
         shellEnded = this.options.shellGroups?.add(pid, input.ownerId);
       }
@@ -242,6 +253,8 @@ export class JobManager {
         releaseRoot();
         shellEnded?.();
       });
+    } else if (windows) {
+      child.stdin?.end();
     }
     const job: RunningJob = {
       id,

@@ -565,6 +565,77 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     await expect.poll(() => pids.filter(alive), { timeout: 30_000 }).toEqual([]);
   });
 
+  it("keeps a grandchild in the job when JobManager.run starts an intermediate launcher that exits immediately", async () => {
+    const dir = scratchDir("infinitary-windows-launch-order-");
+    const outFile = join(dir, "grand.json");
+    const grandOwnerSockets = new Set<Socket>();
+    const grandOwner = await listen((socket) => {
+      grandOwnerSockets.add(socket);
+      socket.on("close", () => grandOwnerSockets.delete(socket));
+    });
+    const koffiPath = createRequire(import.meta.url).resolve("koffi").replace(/\\/g, "/");
+    const grandScript = join(dir, "grand.js");
+    writeFileSync(
+      grandScript,
+      `const os=require('node:net').connect(${grandOwner.port},'127.0.0.1');os.on('close',()=>process.exit(0));os.on('error',()=>process.exit(0));
+const k=require(${JSON.stringify(koffiPath)}).load('kernel32.dll');
+const c=Buffer.alloc(8);
+if(!k.func('int32_t __stdcall GetProcessTimes(void* p,_Out_ void* c,_Out_ void* e,_Out_ void* k,_Out_ void* u)')(k.func('void* __stdcall GetCurrentProcess()')(),c,Buffer.alloc(8),Buffer.alloc(8),Buffer.alloc(8))) process.exit(1);
+require('node:fs').writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({pid:process.pid, started:'win:'+c.readBigInt64LE(0).toString()}));
+setInterval(()=>{},1000);
+`,
+    );
+    const interScript = join(dir, "inter.js");
+    writeFileSync(
+      interScript,
+      `const { spawn } = require('node:child_process');
+spawn(process.execPath, [${JSON.stringify(grandScript)}], { detached: true, stdio: 'ignore', windowsHide: true });
+process.exit(0);
+`,
+    );
+    const jobs = new JobManager({ onExit: () => {} });
+    const node = process.execPath.replace(/\\/g, "/");
+    let grand: { pid: number; started: string } | undefined;
+    try {
+      const outcome = await jobs.run({
+        ownerId: "task",
+        command: `"${node}" "${interScript.replace(/\\/g, "/")}"`,
+        cwd: dir,
+      });
+      expect(outcome).toMatchObject({ kind: "done", exitCode: 0 });
+      await expect.poll(() => existsSync(outFile), { timeout: 10_000 }).toBe(true);
+      grand = JSON.parse(readFileSync(outFile, "utf8")) as { pid: number; started: string };
+      expect(grand.pid).toBeGreaterThan(0);
+      expect(alive(grand.pid)).toBe(true);
+      const members = windowsJobs.members();
+      expect(members).not.toBeNull();
+      const inAnyJob = [...(members?.values() ?? [])].some((pids) => pids.includes(grand?.pid ?? -1));
+      expect(inAnyJob).toBe(true);
+      const reading = await findFolderHolders([dir], { protectDescendants: false });
+      const holder =
+        reading.status === "checked"
+          ? reading.holders.find((row) => row.pid === grand?.pid)
+          : undefined;
+      expect(holder).toBeDefined();
+      if (holder) {
+        expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
+      }
+      await expect.poll(() => alive(grand?.pid ?? 0), { timeout: 10_000 }).toBe(false);
+    } finally {
+      try {
+        grandOwner.close();
+        for (const socket of grandOwnerSockets) socket.destroy();
+      } finally {
+        if (grand?.started) {
+          if (alive(grand.pid)) terminateWindowsRun(grand.pid, grand.started);
+          await expect
+            .poll(() => (alive(grand.pid) ? windowsRunHolds(grand.pid, grand.started) : false))
+            .toBe(false);
+        }
+      }
+    }
+  });
+
   it("keeps a program a Pi shell left running after the app that started it exits, until a stop ends it", async () => {
     const dir = scratchDir("infinitary-windows-outlive-");
     const probeSockets = new Set<Socket>();
