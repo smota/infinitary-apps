@@ -84,7 +84,9 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/trunk",
       fetch: "none",
     });
-    expect(spawnSpy).not.toHaveBeenCalled();
+    if (typeof process.getuid === "function") {
+      expect(spawnSpy).not.toHaveBeenCalled();
+    }
 
     // Chained symbolic ref: origin/HEAD -> origin/alias -> origin/trunk
     await git(clone, ["symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/trunk"]);
@@ -96,7 +98,9 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/trunk",
       fetch: "none",
     });
-    expect(spawnSpy).not.toHaveBeenCalled();
+    if (typeof process.getuid === "function") {
+      expect(spawnSpy).not.toHaveBeenCalled();
+    }
 
     // Per-repo verification isolation: a second clone with the same OID still verifies locally first.
     const secondClone = scratchDir("infinitary-fast-refs-clone2-");
@@ -170,7 +174,9 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/master",
       fetch: "none",
     });
-    expect(spawnSpy).not.toHaveBeenCalled();
+    if (typeof process.getuid === "function") {
+      expect(spawnSpy).not.toHaveBeenCalled();
+    }
 
     const worktree = scratchDir("infinitary-fast-refs-wt-");
     await git(clone, ["worktree", "add", "-q", worktree, "-b", "feature/wt"]);
@@ -185,7 +191,9 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ref: "origin/master",
       fetch: "none",
     });
-    expect(spawnSpy).not.toHaveBeenCalled();
+    if (typeof process.getuid === "function") {
+      expect(spawnSpy).not.toHaveBeenCalled();
+    }
   });
 
   it("preserves native git parity on divergence, local-ahead, local-only, detached HEAD, and ambiguous branch names", async () => {
@@ -325,39 +333,49 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     // chain to a valid `refs/remotes/origin/main` so only the early target validator rejects them.
     const { clone: badTarget, sha: badTargetSha } = await initRemoteAndClone("main");
     const badSnap = await readRepoObjectStoreSnapshot(badTarget, badTargetSha);
-    if (!badSnap) throw new Error("Expected object store snapshot");
-    const badStore = {
-      objectsKey: badSnap.objectsKey,
-      oids: new Map([[badTargetSha, badSnap.looseExists]]),
-    };
-    for (const invalidTarget of [
-      "refs/remotes/origin/.hidden",
-      "refs/remotes/origin/trailing.",
-      "refs/remotes/origin/foo.lock/bar",
-    ]) {
-      const targetFile = join(badTarget, ".git", ...invalidTarget.split("/"));
-      mkdirSync(join(targetFile, ".."), { recursive: true });
-      writeFileSync(targetFile, "ref: refs/remotes/origin/main\n");
-      writeFileSync(
-        join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
-        `ref: ${invalidTarget}\n`,
-      );
-      expect(await tryResolveDispatchBaseFast(badTarget, "origin", badStore)).toBeUndefined();
+    if (typeof process.getuid === "function") {
+      if (!badSnap) throw new Error("Expected object store snapshot");
+      const badStore = {
+        objectsKey: badSnap.objectsKey,
+        oids: new Map([[badTargetSha, badSnap.looseExists]]),
+      };
+      for (const invalidTarget of [
+        "refs/remotes/origin/.hidden",
+        "refs/remotes/origin/trailing.",
+        "refs/remotes/origin/foo.lock/bar",
+      ]) {
+        const targetFile = join(badTarget, ".git", ...invalidTarget.split("/"));
+        mkdirSync(join(targetFile, ".."), { recursive: true });
+        writeFileSync(targetFile, "ref: refs/remotes/origin/main\n");
+        writeFileSync(
+          join(badTarget, ".git", "refs", "remotes", "origin", "HEAD"),
+          `ref: ${invalidTarget}\n`,
+        );
+        expect(await tryResolveDispatchBaseFast(badTarget, "origin", badStore)).toBeUndefined();
+      }
+    } else {
+      expect(badSnap).toBeUndefined();
+      expect(await tryResolveDispatchBaseFast(badTarget, "origin")).toBeUndefined();
     }
 
     // Corrupt/invalid loose ref must not fall back to stale packed-refs
     const { clone: stalePack, sha: staleSha } = await initRemoteAndClone("main");
     await git(stalePack, ["pack-refs", "--all"]);
     const staleSnap = await readRepoObjectStoreSnapshot(stalePack, staleSha);
-    if (!staleSnap) throw new Error("Expected object store snapshot");
     mkdirSync(join(stalePack, ".git", "refs", "heads"), { recursive: true });
     writeFileSync(join(stalePack, ".git", "refs", "heads", "main"), "not-a-valid-sha\n");
-    expect(
-      await tryResolveDispatchBaseFast(stalePack, "origin", {
-        objectsKey: staleSnap.objectsKey,
-        oids: new Map([[staleSha, staleSnap.looseExists]]),
-      }),
-    ).toBeUndefined();
+    if (typeof process.getuid === "function") {
+      if (!staleSnap) throw new Error("Expected object store snapshot");
+      expect(
+        await tryResolveDispatchBaseFast(stalePack, "origin", {
+          objectsKey: staleSnap.objectsKey,
+          oids: new Map([[staleSha, staleSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    } else {
+      expect(staleSnap).toBeUndefined();
+      expect(await tryResolveDispatchBaseFast(stalePack, "origin")).toBeUndefined();
+    }
 
     // Warmed oversized packed-refs defers to git (verified via Git launch) and still resolves
     const { clone: bigPack, sha: bigSha } = await initRemoteAndClone("main");

@@ -153,7 +153,8 @@ async function hasTrustedRepositoryOwnership(
   layout: GitLayout,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  if (typeof process.getuid !== "function") return true;
+  // Windows ACL/SID trust cannot be established without native Git; defer there.
+  if (typeof process.getuid !== "function") return false;
   const uid = process.getuid();
   const [repoInfo, dotGitInfo, gitInfo, commonInfo] = await Promise.all([
     stat(repo).catch(() => null),

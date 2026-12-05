@@ -192,7 +192,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
     reader.tick();
     await expect.poll(() => headCalls, { timeout: 15_000, interval: 25 }).toBe(8);
     const pass2Close = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
-    expect(spawnSpy).not.toHaveBeenCalled();
+    if (typeof process.getuid === "function") {
+      expect(spawnSpy).not.toHaveBeenCalled();
+    }
     expect(maxConcurrentHeads).toBe(1);
     if (pass2Open && pass2Close) {
       expect(stallsInWindow(pass2Open, pass2Close)).toEqual([]);
