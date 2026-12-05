@@ -1,0 +1,9 @@
+{
+  "entries": [],
+  "exclusions": [
+    {
+      "id": "fix-windows-attachment-assertions",
+      "reason": "Test-only portability fix in savedOutsideData.test.ts using node:path basename() for Windows path separators, with no production code or user-facing behavior change."
+    }
+  ]
+}

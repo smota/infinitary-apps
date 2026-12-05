@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { GOOGLE_DATA_KEPT, NOTICE_ACCEPTED } from "@shared/integrations";
 import { fencedSpans } from "@shared/outsideData";
 import { outsideDataDeletedNote } from "@shared/savedOutsideData";
@@ -351,9 +351,7 @@ describe("words from outside in saved conversations", () => {
     w.clock.now += 1 * DAY + 2 * 60 * 60 * 1000;
     await w.saved.sweep();
     expect([existsSync(first), existsSync(second)]).toEqual([false, true]);
-    expect(w.reads.filesOf("task-1").map((entry) => entry.file)).toEqual([
-      second.split("/").at(-1),
-    ]);
+    expect(w.reads.filesOf("task-1").map((entry) => entry.file)).toEqual([basename(second)]);
 
     await w.saved.deleteNow();
     expect(existsSync(second)).toBe(false);
@@ -368,7 +366,7 @@ describe("words from outside in saved conversations", () => {
       status: "running",
       deviceId: "875ece86-3e09-4c54-a108-15fafad9b31b",
     });
-    const there = (await w.crewSaves("task-3", randomBytes(1_024))).split("/").at(-1);
+    const there = basename(await w.crewSaves("task-3", randomBytes(1_024)));
     w.clock.now += 31 * DAY;
     // Not updated yet: it follows on a later pass.
     w.placed.answers.push({ computer: "Kun's Mac mini", until: "update" }, "unchanged");
