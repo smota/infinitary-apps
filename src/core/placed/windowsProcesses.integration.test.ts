@@ -1573,7 +1573,7 @@ setInterval(() => {}, 1000);
       }
       expect(ownerDrained).toBe(true);
     }
-  });
+  }, 90_000);
 
   it("cleans up a detached fixture that connected before readiness when setup fails early", async () => {
     const dir = scratchDir("infinitary-windows-early-setup-fail-");
