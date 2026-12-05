@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import koffi from "koffi";
 import type { ProcessReading } from "./processResources";
+import { windowsFfiWorker } from "./windowsFfiWorker";
 
 /**
  * What Windows lists of its programs, read from the system itself rather
@@ -44,7 +45,6 @@ const ERROR_INSUFFICIENT_BUFFER = 122;
 const TCP_ROW_BYTES = 24;
 
 const PROCESS_TERMINATE = 0x0001;
-const PROCESS_VM_READ = 0x0010;
 const PROCESS_SET_QUOTA = 0x0100;
 const PROCESS_SUSPEND_RESUME = 0x0800;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -52,14 +52,6 @@ const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const JOB_ACCESS = 0x0004 | 0x0001 | 0x0010;
 /** `JobObjectBasicProcessIdList`. */
 const JOB_PROCESS_IDS = 3;
-/** `PROCESS_BASIC_INFORMATION`'s size and its `PebBaseAddress`. */
-const BASIC_INFORMATION_BYTES = 48;
-const PEB_BASE = 8;
-/** The PEB's `ProcessParameters`, and their `CurrentDirectory.DosPath`. */
-const PEB_PARAMETERS = 0x20;
-const PARAMETERS_CURRENT_DIRECTORY = 0x38;
-/** The longest path `QueryFullProcessImageNameW` and a working folder can hold, in characters. */
-const PATH_CHARACTERS = 32_768;
 
 /** A Windows birth stamp: its 100 ns ticks since 1601, which the system never repeats for a number. */
 export function windowsBirth(createTime: bigint): string {
@@ -191,21 +183,6 @@ type Native = {
     reserved: number,
   ) => number;
   openProcess: (access: number, inherit: number, pid: number) => Handle;
-  queryProcess: (
-    process: Handle,
-    kind: number,
-    buffer: Buffer,
-    size: number,
-    returned: number[],
-  ) => number;
-  readMemory: (
-    process: Handle,
-    address: bigint,
-    buffer: Buffer,
-    size: number,
-    read: number[],
-  ) => number;
-  imageName: (process: Handle, flags: number, buffer: Buffer, size: number[]) => number;
   processTimes: (
     process: Handle,
     created: Buffer,
@@ -234,20 +211,11 @@ function system(): Native {
     querySystem: ntdll.func(
       "int32_t __stdcall NtQuerySystemInformation(int32_t kind, _Out_ void *buffer, uint32_t size, _Out_ uint32_t *needed)",
     ),
-    queryProcess: ntdll.func(
-      "int32_t __stdcall NtQueryInformationProcess(void *process, int32_t kind, _Out_ void *buffer, uint32_t size, _Out_ uint32_t *returned)",
-    ),
     tcpTable: iphlpapi.func(
       "uint32_t __stdcall GetExtendedTcpTable(_Out_ void *table, _Inout_ uint32_t *size, int32_t order, uint32_t family, int32_t kind, uint32_t reserved)",
     ),
     openProcess: kernel32.func(
       "void * __stdcall OpenProcess(uint32_t access, int32_t inherit, uint32_t pid)",
-    ),
-    readMemory: kernel32.func(
-      "int32_t __stdcall ReadProcessMemory(void *process, uint64_t address, _Out_ void *buffer, uint64_t size, _Out_ uint64_t *read)",
-    ),
-    imageName: kernel32.func(
-      "int32_t __stdcall QueryFullProcessImageNameW(void *process, uint32_t flags, _Out_ void *buffer, _Inout_ uint32_t *size)",
     ),
     processTimes: kernel32.func(
       "int32_t __stdcall GetProcessTimes(void *process, _Out_ void *created, _Out_ void *exited, _Out_ void *kernel, _Out_ void *user)",
@@ -271,20 +239,29 @@ function system(): Native {
   return native;
 }
 
+let syncTableBuffer: Buffer | undefined;
+
 /** The whole process table in one answer, or null when the system would not give it. */
 export function readWindowsTable(): ProcessReading[] | null {
   try {
     const { querySystem } = system();
-    let size = 512 * 1024;
+    if (!syncTableBuffer) syncTableBuffer = Buffer.alloc(512 * 1024);
     for (let attempt = 0; attempt < 8; attempt++) {
-      const buffer = Buffer.alloc(size);
       const needed = [0];
-      const status = querySystem(SYSTEM_PROCESS_INFORMATION, buffer, size, needed);
+      const status = querySystem(
+        SYSTEM_PROCESS_INFORMATION,
+        syncTableBuffer,
+        syncTableBuffer.length,
+        needed,
+      );
       if (status === 0)
-        return processesFromSystemInformation(buffer.subarray(0, needed[0] || size));
+        return processesFromSystemInformation(
+          syncTableBuffer.subarray(0, needed[0] || syncTableBuffer.length),
+        );
       if (status !== STATUS_INFO_LENGTH_MISMATCH) return null;
       // The table can grow between the two calls; ask with room to spare.
-      size = Math.max(size * 2, (needed[0] ?? 0) + 64 * 1024);
+      const size = Math.max(syncTableBuffer.length * 2, (needed[0] ?? 0) + 64 * 1024);
+      syncTableBuffer = Buffer.alloc(size);
     }
     return null;
   } catch {
@@ -322,48 +299,10 @@ function withProcess<T>(pid: number, access: number, read: (process: Handle) => 
   }
 }
 
-function readPointer(process: Handle, address: bigint): bigint | undefined {
-  const buffer = Buffer.alloc(8);
-  return system().readMemory(process, address, buffer, buffer.length, [0])
-    ? buffer.readBigUInt64LE(0)
-    : undefined;
-}
-
-/**
- * The working folder a program of this account works in, from its own
- * process parameters: the folder it was started in or last changed to.
- * A program of another account, or one that ended, has none.
- */
-function workingFolder(process: Handle): string | undefined {
-  const { queryProcess, readMemory } = system();
-  const basic = Buffer.alloc(BASIC_INFORMATION_BYTES);
-  if (queryProcess(process, 0, basic, basic.length, [0]) !== 0) return undefined;
-  const peb = basic.readBigUInt64LE(PEB_BASE);
-  if (peb === 0n) return undefined;
-  const parameters = readPointer(process, peb + BigInt(PEB_PARAMETERS));
-  if (!parameters) return undefined;
-  // CurrentDirectory.DosPath: its length in bytes, then (aligned) its buffer.
-  const text = Buffer.alloc(16);
-  if (!readMemory(process, parameters + BigInt(PARAMETERS_CURRENT_DIRECTORY), text, 16, [0]))
-    return undefined;
-  const length = text.readUInt16LE(0);
-  const address = text.readBigUInt64LE(8);
-  if (length === 0 || length > PATH_CHARACTERS * 2 || address === 0n) return undefined;
-  const path = Buffer.alloc(length);
-  if (!readMemory(process, address, path, length, [0])) return undefined;
-  return windowsFolder(path.toString("utf16le"));
-}
-
 /** A folder as Windows writes it, without the `\\?\` prefix or a trailing separator below its drive. */
 export function windowsFolder(path: string): string {
   const plain = path.replace(/^\\\\\?\\/, "");
   return /^[A-Za-z]:\\$/.test(plain) ? plain : plain.replace(/[\\/]+$/, "");
-}
-
-function imagePath(process: Handle, buffer: Buffer): string | undefined {
-  const size = [PATH_CHARACTERS];
-  if (!system().imageName(process, 0, buffer, size)) return undefined;
-  return buffer.subarray(0, (size[0] ?? 0) * 2).toString("utf16le");
 }
 
 /** What one program of this account works in and runs: its working folder and its program file. */
@@ -378,30 +317,8 @@ export type WindowsPlaces = { folder?: string; image?: string };
 export function readWindowsPlaces(
   pids: readonly number[],
   { image: withImage }: { image: boolean },
-): Map<number, WindowsPlaces> | null {
-  try {
-    system();
-  } catch {
-    return null;
-  }
-  const buffer = Buffer.alloc(PATH_CHARACTERS * 2);
-  const places = new Map<number, WindowsPlaces>();
-  for (const pid of pids) {
-    const read: WindowsPlaces | undefined =
-      withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, (process) => {
-        const folder = workingFolder(process);
-        const image = withImage ? imagePath(process, buffer) : undefined;
-        return { ...(folder ? { folder } : {}), ...(image ? { image } : {}) };
-      }) ??
-      (withImage
-        ? withProcess(pid, PROCESS_QUERY_LIMITED_INFORMATION, (process) => {
-            const image = imagePath(process, buffer);
-            return image ? { image } : {};
-          })
-        : undefined);
-    if (read && (read.folder || read.image)) places.set(pid, read);
-  }
-  return places;
+): Promise<Map<number, WindowsPlaces> | null> {
+  return windowsFfiWorker.readPlaces(pids, withImage);
 }
 
 /** A program's file name, as its holder's name (`node.exe`). */
@@ -481,9 +398,11 @@ export function resumeWindowsRun(pid: number, birth: string): "resumed" | "other
  * the app can only put a program in a job once it runs, by which time it
  * may have started one (Git Bash's launcher starts its bash at once).
  */
-function joinStarted(job: Handle, leader: number): void {
-  const rows = readWindowsTable();
-  if (!rows) return;
+function joinStartedFromRows(
+  job: Handle,
+  leader: number,
+  rows: readonly ProcessReading[],
+): void {
   const children = new Map<number, number[]>();
   for (const row of rows) children.set(row.parent, [...(children.get(row.parent) ?? []), row.pid]);
   const pending = [...(children.get(leader) ?? [])];
@@ -533,7 +452,7 @@ export class WindowsJobs {
    * or undefined when the app cannot reach it, it has ended, or a job the app
    * keeps under its number still holds a program.
    */
-  lead(pid: number, started?: string): string | undefined {
+  lead(pid: number, started?: string, rows?: readonly ProcessReading[]): string | undefined {
     const held = this.jobs.get(pid);
     if (held && held.started === started) return started;
     try {
@@ -562,7 +481,8 @@ export class WindowsJobs {
           // Kept in the order made, which `groupsFromJobs` reads for nesting.
           this.jobs.delete(pid);
           this.jobs.set(pid, { handle: job, started: birth });
-          joinStarted(job, pid);
+          if (rows) joinStartedFromRows(job, pid, rows);
+          else void windowsFfiWorker.joinStarted(jobName(pid, birth), pid).catch(() => {});
           return birth;
         },
       );
@@ -625,9 +545,12 @@ export class WindowsJobs {
 /** One set of jobs in each app process, read by every process-table reading. */
 export const windowsJobs = new WindowsJobs();
 
-export function readWindowsProcesses(jobs: WindowsJobs = windowsJobs): ProcessReading[] | null {
+export async function readWindowsProcesses(
+  jobs: WindowsJobs = windowsJobs,
+): Promise<ProcessReading[] | null> {
+  // Run table read on the worker first so any queued `joinStarted` finishes before `jobs.members()`.
+  const rows = await windowsFfiWorker.readTable();
   const lists = jobs.members();
-  const rows = readWindowsTable();
   if (!rows || !lists) return null;
   const groups = groupsFromJobs(lists);
   for (const row of rows) {

@@ -107,7 +107,7 @@ export async function claimShellGroup(
   if (!row || row.exited) return false;
   if ((options.platform ?? hostPlatform()) === "win32") {
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
-    const started = (options.jobs ?? windowsJobs).lead(pid, row.started);
+    const started = (options.jobs ?? windowsJobs).lead(pid, row.started, rows);
     if (!started) return false;
     groups.add(pid, owner, started);
     return true;

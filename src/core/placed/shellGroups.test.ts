@@ -246,6 +246,25 @@ describe("a Claude crewmate's shell on Windows", () => {
     expect(inCrewShell(later, new Map([[WIN_SHELL, later]]), shells)).toBe(false);
   });
 
+  it("passes the already-read process table to lead so claiming a shell group avoids a duplicate table read", async () => {
+    const groups = new ShellGroups();
+    const rows = winRows(11208);
+    let receivedRows: readonly ProcessReading[] | undefined;
+    const claimed = await claimShellGroup(groups, "task-w", WIN_SHELL, {
+      appPid: WIN_APP,
+      platform: "win32",
+      read: async () => rows,
+      jobs: {
+        lead: (_pid, started, table) => {
+          receivedRows = table;
+          return started;
+        },
+      },
+    });
+    expect(claimed).toBe(true);
+    expect(receivedRows).toBe(rows);
+  });
+
   it("keeps nothing when the app did not start the program, or the job under its number still holds an earlier program", async () => {
     const groups = new ShellGroups();
     let asked = 0;

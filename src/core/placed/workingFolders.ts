@@ -69,7 +69,7 @@ export async function readWorkingFolders(
     return listed === null ? null : workingFoldersFromLsof(listed);
   }
   if (platform === "win32") {
-    const places = readWindowsPlaces(pids, { image: false });
+    const places = await readWindowsPlaces(pids, { image: false });
     if (!places) return null;
     return new Map(
       [...places].flatMap(([pid, place]) => (place.folder ? [[pid, place.folder] as const] : [])),

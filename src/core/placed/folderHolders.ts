@@ -96,12 +96,12 @@ async function procHolders(
  * a program file from one, on Windows, which keeps such a folder from being
  * removed. A file a program holds open there without either is not read.
  */
-function windowsHolders(
+async function windowsHolders(
   pids: readonly number[],
   prefixes: readonly string[],
   excluded: readonly string[],
-): Map<number, string> | null {
-  const places = readWindowsPlaces(pids, { image: true });
+): Promise<Map<number, string> | null> {
+  const places = await readWindowsPlaces(pids, { image: true });
   if (!places) return null;
   const holders = new Map<number, string>();
   for (const [pid, { folder, image }] of places) {
@@ -164,7 +164,7 @@ export async function findFolderHolders(
     platform === "darwin"
       ? await lsofHolders(prefixes, excluded)
       : platform === "win32"
-        ? windowsHolders(
+        ? await windowsHolders(
             (listed ?? []).map((row) => row.pid),
             prefixes,
             excluded,

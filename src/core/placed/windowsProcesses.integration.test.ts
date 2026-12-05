@@ -447,8 +447,9 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       reading.status === "checked" ? reading.holders.find((row) => row.pid === pid) : undefined;
     expect(holder?.name.toLowerCase()).toBe("node.exe");
     if (!holder) return;
+    const exited = once(child, "exit");
     expect((await endHolder(holder, { graceMs: 2_000 })).outcome).toBe("ended");
-    await once(child, "exit");
+    await exited;
   });
 });
 
