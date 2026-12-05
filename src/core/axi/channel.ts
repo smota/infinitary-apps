@@ -32,6 +32,7 @@ import {
 } from "../integrations";
 import { type LoadClaim, type LoadReceipt, loadWaitWords, type TaskLoad } from "../placed/loadLine";
 import { claimShellGroup, type ShellGroups } from "../placed/shellGroups";
+import { hostPlatform } from "../platform";
 import type { SecretAskInput } from "../secrets/asks";
 import type { SecretBringRequest } from "../secrets/bring";
 import {
@@ -541,20 +542,30 @@ export class AxiChannel {
       return;
     }
     const form = new URLSearchParams(body);
-    // A Claude crewmate's shell naming its process number: no command runs,
-    // and its answer says nothing either way, so the command it runs next
-    // starts as it would have.
+    // A Claude crewmate's shell naming its process number: on Windows the
+    // channel assigns its job before the shell runs the command, and refuses
+    // if assignment fails; on POSIX the answer keeps the command running.
     if (form.get("tool") === CREW_SHELL_PROGRAM) {
       const pid = Number(form.get("pid"));
       const groups = this.options.shellGroups;
+      let kept = false;
       if (groups && Number.isSafeInteger(pid) && pid > 0) {
-        const kept = await claimShellGroup(groups, grant.taskId, pid).catch(() => false);
+        kept = await claimShellGroup(groups, grant.taskId, pid).catch(() => false);
         if (!kept)
           console.warn(
             `[task-commands] kept no shell group for program ${pid} of task ${grant.taskId}, so the command door cannot refuse what it leaves running`,
           );
       }
-      answer({ exitCode: 0, stdout: "" });
+      if (hostPlatform() === "win32" && !kept) {
+        answer(
+          failed(
+            "Could not assign the Windows shell job for this task.",
+            "SHELL_GROUP_REFUSED",
+          ),
+        );
+        return;
+      }
+      answer({ exitCode: 0, stdout: "ok" });
       return;
     }
     // Every answer from here comes back through the shell, a refusal too.

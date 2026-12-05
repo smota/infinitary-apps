@@ -126,6 +126,12 @@ export const NO_GIT_BASH =
 export class JobManager {
   private readonly jobs = new Map<string, RunningJob>();
   /**
+   * Launches not yet promoted to `jobs` (pending Windows job assignment or
+   * inside their synchronous cap), so `killForOwner` and `disposeAll` disarm
+   * their gate and stop them too.
+   */
+  private readonly pending = new Map<string, Map<string, () => void>>();
+  /**
    * Shells still inside their limit, by the id each tells its commands
    * (`SHELL_ID_ENV`), and whether a task command in it reached the app.
    */
@@ -228,6 +234,23 @@ export class JobManager {
       // born inside the job and survives intermediate-launcher exits.
       stdio: [windows ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (windows) child.stdin?.on("error", () => {});
+    let disarmed = false;
+    const disarm = () => {
+      if (disarmed) return;
+      disarmed = true;
+      child.stdin?.end();
+      killGroup({ child, windows }, "SIGTERM");
+    };
+    const ownerPending = this.pending.get(input.ownerId) ?? new Map<string, () => void>();
+    ownerPending.set(id, disarm);
+    this.pending.set(input.ownerId, ownerPending);
+    const dropPending = () => {
+      const map = this.pending.get(input.ownerId);
+      if (!map) return;
+      map.delete(id);
+      if (map.size === 0) this.pending.delete(input.ownerId);
+    };
     let leading: Promise<void> | undefined;
     if (child.pid) {
       const pid = child.pid;
@@ -243,7 +266,7 @@ export class JobManager {
         leading = windowsJobs
           .leadOwn(pid)
           .then((result) => {
-            if (!result?.adopted) {
+            if (disarmed || childExited || !result?.adopted) {
               child.stdin?.end();
               return;
             }
@@ -297,6 +320,7 @@ export class JobManager {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       const becomeJob = () => {
+        dropPending();
         this.limited.delete(shellId);
         if (becameJob || exited) return;
         becameJob = true;
@@ -311,6 +335,7 @@ export class JobManager {
       });
       child.on("close", (code, signal) => {
         exited = true;
+        dropPending();
         const endedAt = this.now();
         this.limited.delete(shellId);
         if (timer) clearTimeout(timer);
@@ -414,6 +439,7 @@ export class JobManager {
    * later boot has anything to say about them.
    */
   killForOwner(ownerId: string): void {
+    for (const disarm of this.pending.get(ownerId)?.values() ?? []) disarm();
     for (const job of this.jobs.values()) {
       if (job.ownerId !== ownerId) continue;
       job.stoppedBy = "owner";
@@ -428,6 +454,9 @@ export class JobManager {
    * the kill: a row a crash leaves unmarked only ever says less.
    */
   disposeAll(): void {
+    for (const ownerMap of this.pending.values()) {
+      for (const disarm of ownerMap.values()) disarm();
+    }
     for (const job of this.jobs.values()) {
       job.stoppedBy = "quit";
       killGroup(job, "SIGKILL");

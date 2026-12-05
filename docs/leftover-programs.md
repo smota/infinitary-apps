@@ -25,7 +25,8 @@ The working copy's retirement and the temporary folder's removal (`TaskTempFiles
 1. Each registered stop runs once, newest first, in its own process group with the host's environment, for at most a minute; the file is emptied first, so a close asked again runs none, and a stop that failed or did not finish is kept (see "What a close leaves").
    The task's keeps follow the stops: a merged or answered close leaves each job running, and any other close runs each keep's remove once, as a stop runs (see "A job the captain asked to keep").
 2. The app lists the programs that hold a file open under the working copy or the temporary folder, or work in one of them: through `lsof` on a Mac, `/proc` on Linux, and on Windows each program's working folder and program file as the system lists them (`src/core/placed/folderHolders.ts`).
-   Only the names under those folders are kept from what the system lists.
+   On Windows, the sweep also includes programs still running in the closing task's birth-verified shell jobs (`ShellGroups.jobsForClose`, `ownedGroups`) even outside those folders, falling back to `"program"` if an optional image-name lookup fails; Mac and Linux stay folder-only.
+   Only the names under those folders and those Windows job members' names are kept from what the system lists.
    A reading cut short at its time limit counts as unreadable, never as a list with no holders.
 3. A holder is left alone when it is the app, one of its ancestors or anything the app started (a live task's shell commands among them), when it runs in a heavy-run group another live task declared (`docs/heavy-runs.md`), or when it was already running before the task started.
 4. Each other holder gets an end request, then a kill after five seconds; its birth is read before each signal, so a number the system gave a new program is never signalled.

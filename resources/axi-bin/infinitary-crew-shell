@@ -10,9 +10,10 @@
 # command until the task closes. Then it runs the command in the shell the
 # client was told to use (CLAUDE_CODE_SHELL). On Windows, where no group is
 # started, the app makes this program lead a job instead, which the command
-# and everything it starts are in. If the app cannot be told, the command
-# still runs. Only shell builtins and the system's curl run here; the
-# key travels as a header read from its file, never on a command line.
+# started and everything it starts are in, and refuses to run the command
+# if the claim cannot be registered. On POSIX, if the app cannot be told,
+# the command still runs. Only shell builtins and the system's curl run here;
+# the key travels as a header read from its file, never on a command line.
 
 for command do :; done
 if [ "$#" -eq 0 ]; then
@@ -39,7 +40,7 @@ case $address in
   *) port= ;;
 esac
 case $port in
-  '' | *[!0-9]*) ;;
+  '' | *[!0-9]*) [ -n "$windows" ] && exit 1 ;;
   *)
     if [ -r "$key" ]; then
       curl=/usr/bin/curl
@@ -47,14 +48,24 @@ case $port in
       # -q first: no ~/.curlrc may add options to this request. The app
       # answers once it has read the process table, which it gives up on
       # after 5 s (RESOURCE_READ_TIMEOUT_MS); this waits twice that for an
-      # app that does not answer, then runs the command anyway.
-      if ! "$curl" -q --fail --silent --noproxy '*' --max-time 10 --output /dev/null \
+      # app that does not answer, then runs on POSIX or refuses on Windows.
+      response=$("$curl" -q --fail --silent --noproxy '*' --max-time 10 \
         -H @"$key" \
         --data-urlencode "tool=infinitary-crew-shell" \
         --data-urlencode "pid=$pid" \
-        "http://$address/run" 2>/dev/null; then
-        [ -n "$windows" ] && exit 1
+        "http://$address/run" 2>/dev/null)
+      curl_status=$?
+      if [ -n "$windows" ]; then
+        [ "$curl_status" -eq 0 ] || exit 1
+        nl='
+'
+        status=${response%%"$nl"*}
+        rest=${response#*"$nl"}
+        ack=${rest%%"$nl"*}
+        [ "$status" = "0" ] && [ "$ack" = "ok" ] || exit 1
       fi
+    else
+      [ -n "$windows" ] && exit 1
     fi
     ;;
 esac

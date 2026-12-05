@@ -19,6 +19,7 @@ import type { TaskFiles } from "../files/taskFiles";
 import type { HostBrowserFrame, HostChildSpawner, HostTaskBrowser } from "../host";
 import type { TaskIntegrations } from "../integrations";
 import type { LoadLine } from "../placed/loadLine";
+import type { ShellGroups } from "../placed/shellGroups";
 import type { SecretsCatalog, SecretsCommand } from "../secrets/requests";
 import type { LeftBehindHere } from "../tasks/leftBehind";
 import { keepsThere, taskStopsCommand } from "../tasks/taskStops";
@@ -66,6 +67,7 @@ export type ComputerBrowsersOptions = {
   /** This computer's folder for the tasks' keys, emptied when the channel opens and closes. */
   keysDir: string;
   load?: LoadLine;
+  shellGroups?: ShellGroups;
   /** Told the shell a command came from once it reached this computer (`AxiChannelOptions.answering`). */
   answering?: (shell: string) => void;
   /** Where a task's pictures go: its evidence folder here. */
@@ -171,6 +173,7 @@ export class ComputerBrowsers {
       binDir: options.binDir,
       version: options.version,
       keysDir: options.keysDir,
+      ...(options.shellGroups ? { shellGroups: options.shellGroups } : {}),
       ...(options.answering ? { answering: options.answering } : {}),
     });
     return new ComputerBrowsers(options, channel);

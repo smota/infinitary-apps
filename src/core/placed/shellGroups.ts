@@ -1,6 +1,7 @@
 import { hostPlatform } from "../platform";
 import { TaskService } from "../tasks/taskService";
 import { descendsFrom, type ProcessReading, readProcesses } from "./processResources";
+import { processRoots } from "./processRoots";
 import { readWindowsTable, windowsJobs } from "./windowsProcesses";
 
 /**
@@ -34,7 +35,16 @@ export class ShellGroups {
     // The system gives a number to a new group only once the old one is empty;
     // on Windows the app makes no job under a number whose old job still holds a program.
     const before = this.groups.get(group);
-    if (before) this.owners.get(before.owner)?.delete(group);
+    if (before) {
+      if (
+        before.owner !== owner &&
+        this.open(before.owner) &&
+        (!before.shellEnded || (before.started !== undefined && before.started === started))
+      ) {
+        throw new Error(`Shell group ${group} already belongs to open task ${before.owner}`);
+      }
+      this.owners.get(before.owner)?.delete(group);
+    }
     const shell: ShellGroup = { owner, shellEnded: false, ...(started ? { started } : {}) };
     this.groups.set(group, shell);
     const owned = this.owners.get(owner) ?? new Set<number>();
@@ -125,6 +135,7 @@ export async function claimShellGroup(
     appPid?: number;
     read?: () => Promise<ProcessReading[] | null>;
     platform?: NodeJS.Platform;
+    taskRoots?: ReadonlyMap<number, string>;
     jobs?: {
       leadOwn: (
         pid: number,
@@ -140,11 +151,31 @@ export async function claimShellGroup(
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const row = byPid.get(pid);
   if (!row || row.exited) return false;
+  const matchesTaskLineage = (targetPid: number): boolean => {
+    const roots = options.taskRoots ?? processRoots.read();
+    const ownerRoots: number[] = [];
+    for (const [rootPid, rootOwner] of roots) {
+      if (rootOwner === owner) {
+        ownerRoots.push(rootPid);
+      } else if (descendsFrom(targetPid, rootPid, byPid) === true) {
+        return false;
+      }
+    }
+    return (
+      ownerRoots.length === 0 ||
+      ownerRoots.some((rootPid) => descendsFrom(targetPid, rootPid, byPid) === true)
+    );
+  };
   if (platform === "win32") {
     if (descendsFrom(pid, options.appPid ?? process.pid, byPid) !== true) return false;
+    if (!matchesTaskLineage(pid)) return false;
     const result = await (options.jobs ?? windowsJobs).leadOwn(pid, row.started, rows);
     if (!result) return false;
-    groups.add(pid, owner, result.started);
+    try {
+      groups.add(pid, owner, result.started);
+    } catch {
+      return false;
+    }
     return true;
   }
   const leader = row.group === pid ? row : byPid.get(row.parent);
@@ -152,6 +183,11 @@ export async function claimShellGroup(
     return false;
   if (!leader.started) return false;
   if (descendsFrom(leader.pid, options.appPid ?? process.pid, byPid) !== true) return false;
-  groups.add(leader.pid, owner, leader.started);
+  if (!matchesTaskLineage(leader.pid)) return false;
+  try {
+    groups.add(leader.pid, owner, leader.started);
+  } catch {
+    return false;
+  }
   return true;
 }

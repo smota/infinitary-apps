@@ -633,6 +633,28 @@ process.exit(0);
     const shellGroups = new ShellGroups(() => !closed);
     const jobs = new JobManager({ onExit: () => {}, shellGroups });
     const node = process.execPath.replace(/\\/g, "/");
+    const realLeadOwn = windowsJobs.leadOwn.bind(windowsJobs);
+    let leadCheck:
+      | { pid: number; started?: string; adopted: boolean; inJobAtRelease: boolean }
+      | undefined;
+    const leadSpy = vi
+      .spyOn(windowsJobs, "leadOwn")
+      .mockImplementation(async (pid, expectedStarted, rows) => {
+        const result = await realLeadOwn(pid, expectedStarted, rows);
+        const membersAtRelease = result ? windowsJobs.members()?.get(pid) : undefined;
+        leadCheck = {
+          pid,
+          ...(result?.started ? { started: result.started } : {}),
+          adopted: result?.adopted ?? false,
+          inJobAtRelease: Boolean(
+            result?.adopted &&
+              result.started &&
+              windowsJobs.started(pid) === result.started &&
+              membersAtRelease?.includes(pid),
+          ),
+        };
+        return result;
+      });
     let grand: { pid: number; started: string } | undefined;
     try {
       const outcome = await jobs.run({
@@ -641,6 +663,7 @@ process.exit(0);
         cwd: dir,
       });
       expect(outcome).toMatchObject({ kind: "done", exitCode: 0 });
+      expect(leadCheck).toMatchObject({ adopted: true, inJobAtRelease: true });
       await expect.poll(() => existsSync(outFile), { timeout: 10_000 }).toBe(true);
       grand = JSON.parse(readFileSync(outFile, "utf8")) as { pid: number; started: string };
       expect(grand.pid).toBeGreaterThan(0);
@@ -653,6 +676,7 @@ process.exit(0);
       shellGroups.forgetClosed(["task"]);
       const taskJobs = shellGroups.jobsForClose("task");
       expect(taskJobs.length).toBeGreaterThan(0);
+      expect(taskJobs[0].started).toBe(leadCheck?.started);
       expect(members?.get(taskJobs[0].group)).toContain(grand.pid);
       const folderOnly = await findFolderHolders([dir], { protectDescendants: false });
       expect(folderOnly.status).toBe("checked");
@@ -675,6 +699,7 @@ process.exit(0);
       expect(shellGroups.jobsForClose("task")).toEqual([]);
       await expect.poll(() => alive(grand?.pid ?? 0), { timeout: 10_000 }).toBe(false);
     } finally {
+      leadSpy.mockRestore();
       let ownerDrained = true;
       try {
         ownerDrained = await closeOwnerSockets(grandOwner, grandOwnerSockets);
@@ -690,51 +715,77 @@ process.exit(0);
     }
   });
 
-  it("refuses to run the payload when JobManager.run fails Windows job assignment", async () => {
+  it("refuses to run the payload when JobManager.run fails Windows job assignment or closes while pending", async () => {
     const dir = scratchDir("infinitary-windows-gate-refusal-");
     const markerFile = join(dir, "ran.txt");
+    const markerScript = join(dir, "mark.js");
+    writeFileSync(
+      markerScript,
+      `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "ran");\n`,
+    );
     const jobs = new JobManager({ onExit: () => {} });
     const node = process.execPath.replace(/\\/g, "/");
+    const command = `"${node}" "${markerScript.replace(/\\/g, "/")}"`;
     const spy = vi.spyOn(windowsJobs, "leadOwn").mockResolvedValueOnce(undefined);
     try {
       const outcome = await jobs.run({
         ownerId: "task",
-        command: `"${node}" -e "require('node:fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"`,
+        command,
         cwd: dir,
       });
       expect(outcome).toMatchObject({ kind: "done", exitCode: 125 });
+      expect(existsSync(markerFile)).toBe(false);
+
+      // Also verify killForOwner while leadOwn is pending disarms the gate even if leadOwn later succeeds.
+      let releasePending!: (value: { started: string; adopted: boolean }) => void;
+      spy.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releasePending = resolve;
+          }),
+      );
+      const pendingRun = jobs.run({ ownerId: "task-close", command, cwd: dir });
+      await expect.poll(() => typeof releasePending === "function", { timeout: 5_000 }).toBe(true);
+      jobs.killForOwner("task-close");
+      releasePending({ started: "win:1", adopted: true });
+      const closeOutcome = await pendingRun;
+      expect(closeOutcome.kind).toBe("done");
       expect(existsSync(markerFile)).toBe(false);
     } finally {
       spy.mockRestore();
     }
   });
 
-  it("refuses to run the Claude shell command on Windows when the crew-shell claim fails", async () => {
+  it("refuses to run the Claude shell command on Windows when AxiChannel refuses the crew-shell claim", async () => {
     const bash = windowsBash();
     expect(bash).toBeDefined();
     const dir = scratchDir("infinitary-windows-claude-refusal-");
     const markerFile = join(dir, "ran.txt").replace(/\\/g, "/");
-    const keyFile = join(dir, "key");
-    writeFileSync(keyFile, "bad");
-    const env = withCrewShell(
-      hostEnv({
-        INFINITARY_AXI_ADDRESS: "127.0.0.1:1",
-        INFINITARY_AXI_KEY: keyFile,
-      }),
-      { path: [AXI_BIN] },
-    );
-    const prefix = env.CLAUDE_CODE_SHELL_PREFIX ?? "";
-    expect(prefix).toMatch(/infinitary-crew-shell$/);
-    const child = spawn(bash ?? "bash", ["-c", `'${prefix}' 'echo ran > "${markerFile}"'`], {
-      cwd: dir,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+    // Open a real AxiChannel without shellGroups so the channel returns HTTP 200 SHELL_GROUP_REFUSED.
+    const channel = await AxiChannel.open({
+      spawner: forkChildProcess(await bundleAxiProcess()),
+      binDir: AXI_BIN,
+      version: "9.9.9-test",
+      keysDir: join(dir, "keys"),
     });
-    children.push(child);
-    const [code] = await once(child, "exit");
-    expect(code).not.toBe(0);
-    expect(existsSync(markerFile)).toBe(false);
+    const grant = channel.grant("task", {});
+    try {
+      const env = withCrewShell(hostEnv(grant.env), { path: [AXI_BIN] });
+      const prefix = env.CLAUDE_CODE_SHELL_PREFIX ?? "";
+      expect(prefix).toMatch(/infinitary-crew-shell$/);
+      const child = spawn(bash ?? "bash", ["-c", `'${prefix}' 'echo ran > "${markerFile}"'`], {
+        cwd: dir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      children.push(child);
+      const [code] = await once(child, "exit");
+      expect(code).not.toBe(0);
+      expect(existsSync(markerFile)).toBe(false);
+    } finally {
+      channel.close();
+    }
   });
 
   it("keeps a program a Pi shell left running after the app that started it exits, until a stop ends it", async () => {

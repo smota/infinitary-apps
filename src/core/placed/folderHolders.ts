@@ -5,7 +5,13 @@ import { cutText } from "@shared/textCut";
 import { hostPlatform } from "../platform";
 import { procOpenFiles, procPids, readLsof } from "./openFiles";
 import { descendsFrom, type ProcessReading, readProcesses } from "./processResources";
-import { programName, readWindowsPlaces, terminateWindowsRun } from "./windowsProcesses";
+import { processRoots } from "./processRoots";
+import {
+  programName,
+  readWindowsPlaces,
+  terminateWindowsRun,
+  windowsJobs,
+} from "./windowsProcesses";
 import { prefixesOf, under } from "./workingFolders";
 
 /**
@@ -100,22 +106,25 @@ async function windowsHolders(
   rows: readonly ProcessReading[],
   prefixes: readonly string[],
   excluded: readonly string[],
-): Promise<Map<number, string> | null> {
+): Promise<{
+  named: Map<number, string>;
+  places: Map<number, { folder?: string; image?: string; started?: string }>;
+} | null> {
   const places = await readWindowsPlaces(
     rows.map((row) => row.pid),
     { image: true },
   );
   if (!places) return null;
   const byPid = new Map(rows.map((row) => [row.pid, row]));
-  const holders = new Map<number, string>();
+  const named = new Map<number, string>();
   for (const [pid, { folder, image, started }] of places) {
     const expected = byPid.get(pid)?.started;
     if (expected && started !== expected) continue;
     const held = [folder, image].filter((name): name is string => name !== undefined);
     if (held.some((name) => under(name, prefixes) && !under(name, excluded)))
-      holders.set(pid, image ? programName(image) : "");
+      named.set(pid, image ? programName(image) : "");
   }
-  return holders;
+  return { named, places };
 }
 
 /** The app's own process, its ancestors and every program it started: never a leftover. */
@@ -166,62 +175,91 @@ export async function findFolderHolders(
   if (platform !== "darwin" && platform !== "linux" && platform !== "win32")
     return { status: "unsupported" };
   const prefixes = await prefixesOf(folders);
-  const ownedGroups = options.ownedGroups ?? [];
-  if (prefixes.length === 0 && ownedGroups.length === 0) return { status: "checked", holders: [] };
+  const winOwnedGroups =
+    platform === "win32" ? (options.ownedGroups ?? []).filter((g) => Boolean(g.started)) : [];
+  if (prefixes.length === 0 && winOwnedGroups.length === 0) return { status: "checked", holders: [] };
   const excluded = await prefixesOf(options.excludeFolders ?? []);
   // Windows names a holder from the table it lists, so it reads the table first.
   const listed =
-    platform === "win32" && (prefixes.length > 0 || ownedGroups.length > 0)
+    platform === "win32" && (prefixes.length > 0 || winOwnedGroups.length > 0)
       ? await readProcesses()
       : undefined;
   if (listed === null) return { status: "unreadable" };
-  const named =
-    prefixes.length === 0
-      ? new Map<number, string>()
-      : platform === "darwin"
-        ? await lsofHolders(prefixes, excluded)
-        : platform === "win32"
-          ? await windowsHolders(listed ?? [], prefixes, excluded)
-          : await procHolders(prefixes, excluded);
+  let winPlaces: Map<number, { folder?: string; image?: string; started?: string }> | undefined;
+  let named: Map<number, string> | null;
+  if (prefixes.length === 0) {
+    named = new Map<number, string>();
+  } else if (platform === "darwin") {
+    named = await lsofHolders(prefixes, excluded);
+  } else if (platform === "win32") {
+    const winResult = await windowsHolders(listed ?? [], prefixes, excluded);
+    named = winResult ? winResult.named : null;
+    winPlaces = winResult?.places;
+  } else {
+    named = await procHolders(prefixes, excluded);
+  }
   if (!named) return { status: "unreadable" };
   const rows = listed ?? (await readProcesses());
   if (!rows) return { status: "unreadable" };
-  const extraNames = new Map<number, string>();
-  if (ownedGroups.length > 0 && platform === "win32") {
-    const ownedPids = rows
-      .filter(
-        (row) =>
-          !named.has(row.pid) &&
-          !row.exited &&
-          row.pid > 1 &&
-          ownedGroups.some(
-            (g) => row.group === g.group && (!g.started || row.groupStarted === g.started),
-          ),
-      )
-      .map((row) => row.pid);
-    if (ownedPids.length > 0) {
-      const places = await readWindowsPlaces(ownedPids, true);
-      if (!places) return { status: "unreadable" };
-      for (const [pid, place] of places) {
-        if (place.started) {
-          const row = rows.find((r) => r.pid === pid);
-          if (!row || row.started !== place.started) continue;
-        }
-        const label = place.image ? programName(place.image) : undefined;
-        if (label) extraNames.set(pid, label);
+  const ownedMemberPids = new Set<number>();
+  if (winOwnedGroups.length > 0) {
+    const jobMembers = windowsJobs.members();
+    for (const g of winOwnedGroups) {
+      if (g.started && windowsJobs.started(g.group) === g.started) {
+        for (const memberPid of jobMembers?.get(g.group) ?? []) ownedMemberPids.add(memberPid);
       }
     }
   }
-  if (named.size === 0 && ownedGroups.length === 0) return { status: "checked", holders: [] };
-  const family = ownFamily(rows, options.appPid ?? process.pid, options.protectDescendants ?? true);
+  const isOwnedMember = (row: ProcessReading): boolean =>
+    platform === "win32" &&
+    (ownedMemberPids.has(row.pid) ||
+      winOwnedGroups.some((g) => row.group === g.group && row.groupStarted === g.started));
+  const extraNames = new Map<number, string>();
+  if (winOwnedGroups.length > 0) {
+    const missingNamePids: number[] = [];
+    for (const row of rows) {
+      if (named.has(row.pid) || row.exited || row.pid <= 1 || !isOwnedMember(row)) continue;
+      const cached = winPlaces?.get(row.pid);
+      if (cached) {
+        if ((!cached.started || row.started === cached.started) && cached.image) {
+          const label = programName(cached.image);
+          if (label) extraNames.set(row.pid, label);
+        }
+      } else {
+        missingNamePids.push(row.pid);
+      }
+    }
+    if (missingNamePids.length > 0) {
+      const places = await readWindowsPlaces(missingNamePids, { image: true });
+      if (places) {
+        for (const [pid, place] of places) {
+          if (place.started) {
+            const row = rows.find((r) => r.pid === pid);
+            if (!row || row.started !== place.started) continue;
+          }
+          const label = place.image ? programName(place.image) : undefined;
+          if (label) extraNames.set(pid, label);
+        }
+      }
+    }
+  }
+  if (named.size === 0 && winOwnedGroups.length === 0) return { status: "checked", holders: [] };
+  const appPid = options.appPid ?? process.pid;
+  const family = ownFamily(rows, appPid, options.protectDescendants ?? true);
+  const selfAndAncestors = ownFamily(rows, appPid, false);
+  const protectedRoots = processRoots.protected();
   const holders: FolderHolder[] = [];
   for (const row of rows) {
-    const owned = ownedGroups.some(
-      (g) => row.group === g.group && (!g.started || row.groupStarted === g.started),
-    );
+    const owned = isOwnedMember(row);
     const name = named.get(row.pid) ?? (owned ? (extraNames.get(row.pid) ?? "program") : undefined);
     if (name === undefined || row.exited || row.pid <= 1) continue;
-    if (family.has(row.pid) || options.ownedElsewhere?.(row)) continue;
+    const protectedFamily = owned ? selfAndAncestors : family;
+    if (
+      protectedFamily.has(row.pid) ||
+      protectedRoots.has(row.pid) ||
+      options.ownedElsewhere?.(row)
+    )
+      continue;
     if (
       options.startedAt !== undefined &&
       row.bornMs !== undefined &&
