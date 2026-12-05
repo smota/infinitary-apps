@@ -1,0 +1,131 @@
+import { EventEmitter } from "node:events";
+import { WindowsFfiWorkerClient } from "@core/placed/windowsFfiWorker";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+class FakeUtilityChild extends EventEmitter {
+  pid: number | undefined;
+  readonly posted: unknown[] = [];
+  killCalls = 0;
+  killHandler: () => boolean = () => {
+    queueMicrotask(() => this.emit("exit", 1));
+    return true;
+  };
+
+  postMessage(message: unknown): void {
+    this.posted.push(message);
+  }
+
+  kill(): boolean {
+    this.killCalls += 1;
+    return this.killHandler();
+  }
+}
+
+const forked: FakeUtilityChild[] = [];
+const nextFake = vi.hoisted(() => ({ queue: [] as FakeUtilityChild[] }));
+
+vi.mock("electron", () => ({
+  utilityProcess: {
+    fork: () => {
+      const child = nextFake.queue.shift() ?? new FakeUtilityChild();
+      forked.push(child);
+      return child;
+    },
+  },
+}));
+
+import { createWindowsFfiProcessSpawner } from "./windowsFfiProcess";
+
+describe("WindowsFfiWorkerClient + createWindowsFfiProcessSpawner retirement", () => {
+  beforeEach(() => {
+    forked.length = 0;
+    nextFake.queue.length = 0;
+  });
+
+  it("settles pre-spawn error without exit and recovers on next call", async () => {
+    const failed = new FakeUtilityChild();
+    const healthy = new FakeUtilityChild();
+    healthy.pid = 200;
+    nextFake.queue.push(failed, healthy);
+
+    const client = new WindowsFfiWorkerClient(200, createWindowsFfiProcessSpawner("fake.js"));
+    const first = client.readTable();
+    failed.emit("error", new Error("spawn failed"));
+    expect(await first).toBeNull();
+
+    const second = client.readTable();
+    expect(forked).toHaveLength(2);
+    const req = healthy.posted[0] as { id: number };
+    healthy.emit("message", { id: req.id, value: [] });
+    expect(await second).toEqual([]);
+    client.dispose();
+  });
+
+  it("holds the slot on post-spawn error and refused kill until exit, then recovers", async () => {
+    const firstChild = new FakeUtilityChild();
+    let killAttempts = 0;
+    firstChild.killHandler = () => {
+      killAttempts += 1;
+      return killAttempts >= 2;
+    };
+    const secondChild = new FakeUtilityChild();
+    secondChild.pid = 102;
+    nextFake.queue.push(firstChild, secondChild);
+
+    const client = new WindowsFfiWorkerClient(200, createWindowsFfiProcessSpawner("fake.js"));
+    const first = client.readTable();
+    firstChild.pid = 101;
+    firstChild.emit("spawn");
+
+    // Fatal error before exit must NOT release the slot prematurely.
+    firstChild.emit("error", new Error("fatal V8 error"));
+    expect(forked).toHaveLength(1);
+
+    // Timeout triggers kill(), which returns false first, then true on retry.
+    expect(await first).toBeNull();
+    const second = client.readTable();
+    // Slot must still be held while firstChild has not emitted exit.
+    expect(forked).toHaveLength(1);
+
+    await vi.waitFor(() => expect(killAttempts).toBeGreaterThanOrEqual(2));
+    firstChild.emit("exit", 1);
+
+    await vi.waitFor(() => expect(forked).toHaveLength(2));
+    const req = secondChild.posted[0] as { id: number };
+    secondChild.emit("message", { id: req.id, value: [] });
+    expect(await second).toEqual([]);
+    client.dispose();
+  });
+
+  it("carries pending-launch kill through spawn and retires on exit", async () => {
+    const pending = new FakeUtilityChild();
+    pending.killHandler = () => {
+      if (pending.pid === undefined) return false;
+      queueMicrotask(() => pending.emit("exit", 1));
+      return true;
+    };
+    const replacement = new FakeUtilityChild();
+    replacement.pid = 302;
+    nextFake.queue.push(pending, replacement);
+
+    const client = new WindowsFfiWorkerClient(120, createWindowsFfiProcessSpawner("fake.js"));
+    const first = client.readTable();
+    // Timeout occurs while launch is still pending (pid undefined, not spawned).
+    expect(await first).toBeNull();
+    expect(pending.killCalls).toBe(1);
+
+    const second = client.readTable();
+    // Still waiting for pending to spawn and exit.
+    expect(forked).toHaveLength(1);
+
+    // Spawn completes later; adapter must re-issue kill() and retire on exit.
+    pending.pid = 301;
+    pending.emit("spawn");
+    expect(pending.killCalls).toBe(2);
+    await vi.waitFor(() => expect(forked).toHaveLength(2));
+    const req = replacement.posted[0] as { id: number };
+    replacement.emit("message", { id: req.id, value: [] });
+    expect(await second).toEqual([]);
+    client.dispose();
+  });
+});

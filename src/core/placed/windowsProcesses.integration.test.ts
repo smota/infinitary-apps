@@ -649,6 +649,7 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     let spawnCount = 0;
     const stalledPids: number[] = [];
     const exitedPids: number[] = [];
+    const spawnedChildren: ChildProcess[] = [];
     const stallScript =
       "const k=require(process.env.KOFFI_PATH).load('kernel32.dll');" +
       "const h=k.func('void * __stdcall OpenJobObjectW(uint32_t a,int32_t i,const char16_t *n)')(0x001F,0,process.env.JOB_NAME);" +
@@ -658,28 +659,44 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     const client = new WindowsFfiWorkerClient(300, {
       spawn: () => {
         spawnCount += 1;
+        if (spawnCount > 1) {
+          expect(stalledPids).toHaveLength(spawnCount - 1);
+          expect(exitedPids).toHaveLength(spawnCount - 1);
+        }
         const isStall = spawnCount <= 5;
         const child = spawn(process.execPath, ["-e", isStall ? stallScript : WINDOWS_FFI_NODE_BOOTSTRAP], {
           stdio: ["ignore", "ignore", "ignore", "ipc"],
           windowsHide: true,
           env: hostEnv({ KOFFI_PATH: koffiPath, JOB_NAME: jobName }),
         });
+        spawnedChildren.push(child);
         let exited = false;
+        let spawned = false;
+        let killRequested = false;
         const exitListeners: ((code: number | null) => void)[] = [];
         const retire = (code: number | null): void => {
           if (exited) return;
           exited = true;
-          if (isStall && child.pid) exitedPids.push(child.pid);
           for (const listener of exitListeners) listener(code);
         };
-        child.once("exit", retire);
-        child.once("error", () => retire(null));
+        child.once("spawn", () => {
+          spawned = true;
+          if (killRequested && !exited) child.kill("SIGKILL");
+        });
+        child.once("exit", (code) => {
+          if (isStall && child.pid) exitedPids.push(child.pid);
+          retire(code);
+        });
+        child.once("error", () => {
+          if (!spawned && child.pid === undefined) retire(null);
+        });
         const stop = (): void => {
           if (exited) return;
+          killRequested = true;
           try {
-            if (!child.kill("SIGKILL") && child.pid === undefined) retire(null);
+            if (!child.kill("SIGKILL") && child.pid === undefined && !spawned) retire(null);
           } catch {
-            if (child.pid === undefined) retire(null);
+            if (child.pid === undefined && !spawned) retire(null);
           }
         };
         if (!isStall) {
@@ -741,6 +758,13 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       expect(spawnCount).toBe(6);
     } finally {
       client.dispose();
+      for (const child of spawnedChildren) {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }
+      }
       if (!creatorClosed) closeHandle(creatorJob);
     }
   });

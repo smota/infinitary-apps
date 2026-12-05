@@ -78,22 +78,38 @@ function createNodeProcessSpawner(koffiPath: string): HostChildSpawner {
         env: hostEnv(),
       });
       let exited = false;
+      let spawned = false;
+      let killRequested = false;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
       const exitListeners: ((code: number | null) => void)[] = [];
       const retire = (code: number | null): void => {
         if (exited) return;
         exited = true;
+        if (retryTimer) clearTimeout(retryTimer);
         for (const listener of exitListeners) listener(code);
       };
       const stop = (): void => {
         if (exited) return;
+        killRequested = true;
+        let killed = false;
         try {
-          if (!child.kill("SIGKILL") && child.pid === undefined) retire(null);
+          killed = child.kill("SIGKILL");
         } catch {
-          if (child.pid === undefined) retire(null);
+          killed = false;
+        }
+        if (!killed && !exited && (spawned || child.pid !== undefined)) {
+          retryTimer = setTimeout(stop, 50);
+          retryTimer.unref?.();
         }
       };
+      child.once("spawn", () => {
+        spawned = true;
+        if (killRequested && !exited) stop();
+      });
       child.once("exit", retire);
-      child.once("error", () => retire(null));
+      child.once("error", () => {
+        if (!spawned && child.pid === undefined) retire(null);
+      });
       child.send(
         {
           type: "init",
@@ -180,6 +196,7 @@ export class WindowsFfiWorkerClient {
     const live = this.child;
     this.child = undefined;
     live?.kill();
+    for (const hung of this.killing) hung.kill();
   }
 
   private ensureChild(): WindowsFfiChildProcess | undefined {
