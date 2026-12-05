@@ -94,7 +94,12 @@ type Reading = {
   fetchedAt?: number;
   running?: Promise<void>;
   /** The read after the running one, shared by its askers; it fetches when any asker wanted it. */
-  again?: { fetch: boolean; signal?: AbortSignal; done: Promise<void> };
+  again?: {
+    fetch: boolean;
+    signal?: AbortSignal;
+    done: Promise<void>;
+    transfer?: (run: Promise<void>) => void;
+  };
   pending: Map<string, PendingFileRule>;
   settingsPending?: PendingFileSettings;
   faults?: RepositoryFaults;
@@ -110,6 +115,9 @@ export class ProjectFileRules {
   private unregister: (() => void) | undefined;
   private staggerTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly staggerPending = new Set<string>();
+  private readonly slowRetryQueue = new Set<string>();
+  private readonly slowInFlight = new Set<string>();
+  private slowDraining = false;
   private staggerDraining = false;
   private staggerGeneration = 0;
 
@@ -154,10 +162,6 @@ export class ProjectFileRules {
 
   private async drainStagger(generation: number): Promise<void> {
     this.staggerDraining = true;
-    // Repositories that hit `staggerTimeoutMs` are deferred to the end of this
-    // sweep with a generous single-repo budget so healthy repos advance first
-    // while valid slow checkouts still finish and publish their rules.
-    const slowDeferred = new Set<string>();
     try {
       while (generation === this.staggerGeneration) {
         const next = this.staggerPending.values().next();
@@ -165,51 +169,41 @@ export class ProjectFileRules {
         const repoId = next.value;
         this.staggerPending.delete(repoId);
         if (!this.options.repositories().some((repo) => repo.id === repoId)) continue;
-        // Skip repositories that already have an active read (e.g. due-rule fetch or Apply).
-        if (this.readings.get(repoId)?.running) continue;
-        const isSlowRetry = slowDeferred.has(repoId);
-        if (isSlowRetry) {
-          // Run valid slow checkouts without a timeout at the end of the sweep
-          // so they always complete once healthy repositories have been checked.
-          await this.read(repoId, { fetch: false });
-        } else {
-          const controller = new AbortController();
-          const timeoutMs = this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS;
-          let timedOut = false;
-          let graceTimer: ReturnType<typeof setTimeout> | undefined;
-          const stepTimeout = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-          }, timeoutMs);
-          const readPromise = this.read(repoId, { fetch: false, signal: controller.signal });
-          try {
-            await Promise.race([
-              readPromise,
-              new Promise<void>((resolve) => {
-                controller.signal.addEventListener(
-                  "abort",
-                  () => {
-                    // Allow in-flight Git teardown to settle before releasing an uncancelled FS wait.
-                    graceTimer = setTimeout(() => {
-                      // Release `reading.running` if an abandoned FS syscall is still stuck
-                      // so `ready()` and Apply callers do not queue behind it.
-                      const active = this.readings.get(repoId);
-                      if (active?.running === readPromise) active.running = undefined;
-                      resolve();
-                    }, 500);
-                  },
-                  { once: true },
-                );
-              }),
-            ]);
-          } finally {
-            clearTimeout(stepTimeout);
-            if (graceTimer !== undefined) clearTimeout(graceTimer);
-          }
-          if (timedOut && generation === this.staggerGeneration) {
-            slowDeferred.add(repoId);
-            this.staggerPending.add(repoId);
-          }
+        // Skip repositories that already have an active read or an isolated slow retry.
+        if (this.readings.get(repoId)?.running || this.slowInFlight.has(repoId)) continue;
+        const controller = new AbortController();
+        const timeoutMs = this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS;
+        let timedOut = false;
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const stepTimeout = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+        const readPromise = this.read(repoId, { fetch: false, signal: controller.signal });
+        try {
+          await Promise.race([
+            readPromise,
+            new Promise<void>((resolve) => {
+              controller.signal.addEventListener(
+                "abort",
+                () => {
+                  // Allow in-flight Git teardown to settle before releasing an uncancelled FS wait.
+                  graceTimer = setTimeout(() => {
+                    this.abandonRunningRead(repoId, readPromise);
+                    resolve();
+                  }, 500);
+                },
+                { once: true },
+              );
+            }),
+          ]);
+        } finally {
+          clearTimeout(stepTimeout);
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
+        }
+        if (timedOut && generation === this.staggerGeneration) {
+          this.slowRetryQueue.add(repoId);
+          if (!this.slowDraining) void this.drainSlowRetries(generation);
         }
         if (generation !== this.staggerGeneration || this.staggerPending.size === 0) break;
         const delayMs = Math.min(
@@ -228,10 +222,48 @@ export class ProjectFileRules {
     }
   }
 
+  /**
+   * Drains timed-out repositories in an isolated background queue so a
+   * permanently hung checkout cannot stall healthy repositories or future sweeps.
+   */
+  private async drainSlowRetries(generation: number): Promise<void> {
+    this.slowDraining = true;
+    try {
+      while (generation === this.staggerGeneration) {
+        const next = this.slowRetryQueue.values().next();
+        if (next.done) break;
+        const repoId = next.value;
+        this.slowRetryQueue.delete(repoId);
+        if (!this.options.repositories().some((repo) => repo.id === repoId)) continue;
+        this.slowInFlight.add(repoId);
+        try {
+          await this.read(repoId, { fetch: false });
+        } finally {
+          this.slowInFlight.delete(repoId);
+        }
+      }
+    } finally {
+      if (generation === this.staggerGeneration) this.slowDraining = false;
+    }
+  }
+
+  private abandonRunningRead(repoId: string, abandoned: Promise<void>): void {
+    const reading = this.readings.get(repoId);
+    if (!reading || reading.running !== abandoned) return;
+    reading.running = undefined;
+    const queued = reading.again;
+    if (!queued) return;
+    reading.again = undefined;
+    queued.transfer?.(this.read(repoId, { fetch: queued.fetch, signal: queued.signal }));
+  }
+
   private cancelStagger(): void {
     this.staggerGeneration += 1;
     this.staggerDraining = false;
+    this.slowDraining = false;
     this.staggerPending.clear();
+    this.slowRetryQueue.clear();
+    this.slowInFlight.clear();
     if (this.staggerTimer !== undefined) {
       clearTimeout(this.staggerTimer);
       this.staggerTimer = undefined;
@@ -310,14 +342,26 @@ export class ProjectFileRules {
         if (!ask.signal) reading.again.signal = undefined;
         return reading.again.done;
       }
-      const again: { fetch: boolean; signal?: AbortSignal; done: Promise<void> } = {
+      let transfer: ((run: Promise<void>) => void) | undefined;
+      const again: NonNullable<Reading["again"]> = {
         fetch: ask.fetch,
         signal: ask.signal,
-        done: reading.running.then(() => {
-          reading.again = undefined;
-          return this.read(repoId, { fetch: again.fetch, signal: again.signal });
+        done: new Promise<void>((resolve, reject) => {
+          let settled = false;
+          transfer = (run) => {
+            if (settled) return;
+            settled = true;
+            run.then(resolve, reject);
+          };
+          void reading.running?.then(() => {
+            if (settled) return;
+            settled = true;
+            if (reading.again === again) reading.again = undefined;
+            this.read(repoId, { fetch: again.fetch, signal: again.signal }).then(resolve, reject);
+          });
         }),
       };
+      again.transfer = transfer;
       reading.again = again;
       return again.done;
     }
@@ -410,8 +454,14 @@ export class ProjectFileRules {
           if (record.source?.commit !== head || !sameText(record, rule)) {
             ruleOps.push(() => {
               const latest = current(key);
-              if (latest && (latest.source?.commit !== head || !sameText(latest, rule))) {
-                this.options.scheduler.applyFileRule(latest.id, rule, head);
+              if (!latest) return;
+              if (latest.state === "draft" || sameText(latest, rule)) {
+                if (latest.source?.commit !== head || !sameText(latest, rule)) {
+                  this.options.scheduler.applyFileRule(latest.id, rule, head);
+                }
+              } else {
+                // Draft was enabled while later history waited: stage update for Apply.
+                pending.set(key, { commit: head, rule });
               }
             });
           }
@@ -446,7 +496,9 @@ export class ProjectFileRules {
       if (record.state === "draft") {
         ruleOps.push(() => {
           const latest = current(key);
-          if (latest?.state === "draft") this.options.scheduler.retireFileRule(latest.id);
+          if (!latest) return;
+          if (latest.state === "draft") this.options.scheduler.retireFileRule(latest.id);
+          else pending.set(key, { commit: head, removed: true });
         });
       } else if (
         await this.approvedChange(

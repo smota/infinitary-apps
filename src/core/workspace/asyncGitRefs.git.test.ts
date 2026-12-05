@@ -90,30 +90,52 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     await workspace.dispatchBase(secondClone, "origin", { fetch: false });
     expect(spawnSpy).toHaveBeenCalled();
 
-    // Disappearing warmed loose object: deleting the loose commit invalidates the cache and defers to Git.
+    // Disappearing warmed loose object: deleting the loose commit during
+    // verification (after native `rev-parse` succeeds, before caching) must not
+    // cache the missing OID as packed.
     const { clone: looseRepo, sha: looseSha } = await initRemoteAndClone("main");
+    spawnSpy.mockRestore();
+    const realRunGit = gitProcess.runGitProcess;
+    let deletedDuringVerify = false;
+    const looseSpy = vi
+      .spyOn(gitProcess, "runGitProcess")
+      .mockImplementation(async (file, args, options) => {
+        const out = await realRunGit(file, args, options);
+        if (
+          !deletedDuringVerify &&
+          args.includes(looseRepo) &&
+          args.includes("rev-parse") &&
+          args.some((arg) => arg.startsWith("refs/remotes/origin/main")) &&
+          out.trim() === looseSha
+        ) {
+          deletedDuringVerify = true;
+          rmSync(join(looseRepo, ".git", "objects", looseSha.slice(0, 2), looseSha.slice(2)), {
+            force: true,
+          });
+        }
+        return out;
+      });
     expect(await workspace.dispatchBase(looseRepo, "origin", { fetch: false })).toEqual({
       sha: looseSha,
       ref: "origin/main",
       fetch: "none",
     });
-    rmSync(join(looseRepo, ".git", "objects", looseSha.slice(0, 2), looseSha.slice(2)), {
-      force: true,
-    });
+    expect(deletedDuringVerify).toBe(true);
     await expect(workspace.dispatchBase(looseRepo, "origin", { fetch: false })).rejects.toThrow();
+    looseSpy.mockRestore();
 
     // Object-store invalidation: repacking objects/pack re-verifies via Git.
     await git(secondClone, ["repack", "-adq"]);
-    spawnSpy.mockClear();
+    const repackSpy = vi.spyOn(gitProcess, "runGitProcess");
     await workspace.dispatchBase(secondClone, "origin", { fetch: false });
-    expect(spawnSpy).toHaveBeenCalled();
+    expect(repackSpy).toHaveBeenCalled();
 
     // Repositories with objects/info/alternates defer to Git.
     mkdirSync(join(secondClone, ".git", "objects", "info"), { recursive: true });
     writeFileSync(join(secondClone, ".git", "objects", "info", "alternates"), "");
-    spawnSpy.mockClear();
+    repackSpy.mockClear();
     await workspace.dispatchBase(secondClone, "origin", { fetch: false });
-    expect(spawnSpy).toHaveBeenCalled();
+    expect(repackSpy).toHaveBeenCalled();
   });
 
   it("matches native git on main/master fallback and worktrees with zero git spawns", async () => {
@@ -245,28 +267,33 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       fetch: "none",
     });
 
-    // Empty [remote "origin"] followed by [core] ; comment with url = must not
-    // treat origin as configured; with distinct local and remote tips, local wins.
+    // Empty [remote "origin"] followed by [core] ; comment with url = (or line
+    // continuation) must not treat origin as configured: warm `remoteTip` first,
+    // remove local `main`, checkout `other`, and verify native `HEAD` wins.
     const { clone: emptyRemote, sha: remoteTip } = await initRemoteAndClone("main");
-    const localTip = await commitFile(emptyRemote, "local-tip.txt", "local\n", "local tip");
+    await workspace.dispatchBase(emptyRemote, "origin", { fetch: false });
+    await git(emptyRemote, ["checkout", "-q", "-b", "other"]);
+    const otherTip = await commitFile(emptyRemote, "other.txt", "other\n", "other tip");
+    await git(emptyRemote, ["branch", "-D", "main"]);
     writeFileSync(
       join(emptyRemote, ".git", "config"),
       '[remote "origin"]\n[core] ; comment\n\turl = https://example.com/repo.git\n',
     );
-    await workspace.dispatchBase(emptyRemote, "origin", { fetch: false });
-    const emptySnap = await readRepoObjectStoreSnapshot(emptyRemote, remoteTip);
-    if (!emptySnap) throw new Error("Expected object store snapshot");
-    expect(
-      await tryResolveDispatchBaseFast(emptyRemote, "origin", {
-        objectsKey: emptySnap.objectsKey,
-        oids: new Map([[remoteTip, emptySnap.looseExists]]),
-      }),
-    ).toBeUndefined();
     expect(await workspace.dispatchBase(emptyRemote, "origin", { fetch: false })).toEqual({
-      sha: localTip,
-      ref: "main",
+      sha: otherTip,
+      ref: "HEAD",
       fetch: "none",
     });
+    writeFileSync(
+      join(emptyRemote, ".git", "config"),
+      '[core]\n\tcomment = continued \\\n[remote "origin"]\n\turl = https://example.com/repo.git\n',
+    );
+    expect(await workspace.dispatchBase(emptyRemote, "origin", { fetch: false })).toEqual({
+      sha: otherTip,
+      ref: "HEAD",
+      fetch: "none",
+    });
+    expect(otherTip).not.toBe(remoteTip);
 
     // [include] config
     const { clone: withInclude, sha: includeSha } = await initRemoteAndClone("main");

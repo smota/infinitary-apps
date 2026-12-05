@@ -101,15 +101,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
     const gradeTiming = process.env.INFINITARY_PERF_BUDGETS === "1";
     const stalls: FreezeLine[] = [];
-    let waitForWatchdogBarrier: (() => Promise<{ startAt: number; endAt: number }>) | undefined;
-    const stallsInWindow = (windowStartAt: number, barrierStartAt: number) =>
+    type BarrierAck = { startAt: number; endAt: number; line: FreezeLine };
+    let waitForWatchdogBarrier: (() => Promise<BarrierAck>) | undefined;
+    const stallsInWindow = (open: BarrierAck, close: BarrierAck) =>
       stalls.filter((line) => {
         const at = Date.parse(line.at);
-        return (
-          at >= windowStartAt &&
-          at < barrierStartAt &&
-          !line.frames.some((frame) => frame.name === "watchdogAckBarrier")
-        );
+        return at >= open.endAt && at < close.startAt && line !== open.line && line !== close.line;
       });
 
     if (gradeTiming) {
@@ -160,7 +157,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
           .toBe(true);
         await new Promise((resolve) => setTimeout(resolve, 30));
         const startAt = Date.parse(ackLine?.at ?? "");
-        return { startAt, endAt: startAt + (ackLine?.wallMs ?? 0) };
+        return { startAt, endAt: startAt + (ackLine?.wallMs ?? 0), line: ackLine as FreezeLine };
       };
 
       const probeOpen = await waitForWatchdogBarrier();
@@ -173,7 +170,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       edgeInjectedStall();
       const probeClose = await waitForWatchdogBarrier();
       expect(
-        stallsInWindow(probeOpen.endAt, probeClose.startAt).some((line) =>
+        stallsInWindow(probeOpen, probeClose).some((line) =>
           line.frames.some((frame) => frame.name === "edgeInjectedStall"),
         ),
       ).toBe(true);
@@ -189,7 +186,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       endEdgeInjectedStall();
       const probeEndClose = await waitForWatchdogBarrier();
       expect(
-        stallsInWindow(probeClose.endAt, probeEndClose.startAt).some((line) =>
+        stallsInWindow(probeClose, probeEndClose).some((line) =>
           line.frames.some((frame) => frame.name === "endEdgeInjectedStall"),
         ),
       ).toBe(true);
@@ -214,7 +211,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     expect(spawnSpy).not.toHaveBeenCalled();
     expect(maxConcurrentHeads).toBe(1);
     if (pass2Open && pass2Close) {
-      expect(stallsInWindow(pass2Open.endAt, pass2Close.startAt)).toEqual([]);
+      expect(stallsInWindow(pass2Open, pass2Close)).toEqual([]);
     }
 
     // Pass 3 (changed-head + forced-fallback): 1 changed remote/local, 2 local-ahead.
@@ -245,7 +242,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
     const pass3Close = waitForWatchdogBarrier ? await waitForWatchdogBarrier() : undefined;
     expect(maxConcurrentHeads).toBe(1);
     if (pass3Open && pass3Close) {
-      expect(stallsInWindow(pass3Open.endAt, pass3Close.startAt)).toEqual([]);
+      expect(stallsInWindow(pass3Open, pass3Close)).toEqual([]);
     }
   });
 
@@ -314,6 +311,9 @@ describe("ProjectFileRules minute-pass stalls", () => {
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       staggerTimeoutMs: 1_500,
       head: async (repoDir, fetch, signal) => {
+        if (repoDir === stalled.path && expiredAttemptAborted && !signal) {
+          inSlowRetry = true;
+        }
         if (repoDir === healthy.path) {
           stalledSettledBeforeHealthy = !stalledActive;
           stalledCommitAfterHealthy = scheduler.fileRules(stalled.id)[0]?.source?.commit ?? "";
@@ -356,5 +356,61 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(secondStalledSha);
+  });
+
+  it("releases queued direct reads when abandoning an uncancelled metadata read past grace", async () => {
+    const healthy = await makeRepo(11, false);
+    const hung = await makeRepo(12, false);
+    const workspace = new WorkspaceService(appPathsFor(scratchDir("infinitary-pf-abandon-ws-")));
+    const db = freshDatabase();
+    cleanups.push(() => db.close());
+
+    const scheduler = new Scheduler({
+      store: new ScheduleStore(db),
+      notify: () => null,
+      broadcastEvent: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+    });
+
+    let releaseHung: (() => void) | undefined;
+    let hungCalls = 0;
+    const reader = new ProjectFileRules({
+      scheduler,
+      repositories: () => [hung, healthy],
+      projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
+      staggerTimeoutMs: 60,
+      head: async (repoDir, fetch, signal) => {
+        if (repoDir === hung.path) {
+          hungCalls += 1;
+          if (hungCalls === 1) {
+            // Simulate an uncancelled OS FS read that outlives both timeout and 500 ms grace.
+            await new Promise<void>((resolve) => {
+              releaseHung = resolve;
+            });
+          }
+        }
+        return (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
+      },
+      captainMerges: () => [],
+      notify: () => {},
+      now: () => Date.parse("2026-12-05T10:00:00Z"),
+      zone: () => "UTC",
+    });
+    cleanups.push(() => {
+      releaseHung?.();
+      reader.stop();
+    });
+
+    reader.tick();
+    // Queue a direct read on `hung` while the first read is stuck; abandoning must transfer it.
+    const directHung = reader.read(hung.id, { fetch: false });
+    await expect
+      .poll(() => scheduler.fileRules(healthy.id).length, { timeout: 10_000, interval: 25 })
+      .toBe(1);
+    // Second tick while `hung` slow retry is still running still checks `healthy`.
+    reader.tick();
+    await directHung;
+    expect(scheduler.fileRules(hung.id)[0]?.source?.commit).toBe(hung.sha);
+    releaseHung?.();
   });
 });

@@ -172,6 +172,8 @@ function parseRemoteNames(config: string): Set<string> | undefined {
   const names = new Set<string>();
   let currentRemote: string | undefined;
   for (const line of config.split(/\r?\n/)) {
+    // Line continuations can hide section-shaped text inside values; defer to Git.
+    if (line.trimEnd().endsWith("\\")) return undefined;
     if (line.trimStart().startsWith("[")) {
       const header = line.match(SECTION_HEADER_PATTERN);
       if (!header) return undefined;
