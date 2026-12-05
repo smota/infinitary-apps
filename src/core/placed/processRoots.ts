@@ -8,7 +8,7 @@ export class ProcessRoots {
     {
       owner: string;
       started?: string;
-      recover?: (live: { started?: string; parent?: number }) => string | undefined;
+      recover?: (live: { started?: string; parent?: number; bornMs?: number }) => string | undefined;
     }
   >();
   private readonly groups = new Map<number, ProcessGroupOwner>();
@@ -32,7 +32,7 @@ export class ProcessRoots {
     pid: number,
     owner: string,
     protect = false,
-    recover?: (live: { started?: string; parent?: number }) => string | undefined,
+    recover?: (live: { started?: string; parent?: number; bornMs?: number }) => string | undefined,
   ): {
     release: () => void;
     setStarted: (started: string) => void;
@@ -40,7 +40,7 @@ export class ProcessRoots {
     const entry: {
       owner: string;
       started?: string;
-      recover?: (live: { started?: string; parent?: number }) => string | undefined;
+      recover?: (live: { started?: string; parent?: number; bornMs?: number }) => string | undefined;
     } = { owner, ...(recover ? { recover } : {}) };
     this.roots.set(pid, owner);
     this.rootEntries.set(pid, entry);
@@ -58,13 +58,19 @@ export class ProcessRoots {
     };
   }
 
+  /** Returns the opaque registration token currently bound to `pid`. */
+  entryOf(pid: number): unknown {
+    return this.rootEntries.get(pid);
+  }
+
   /** Recovers an unpinned birth for an exact `addWithBirth` registration when a prior read was unavailable. */
   recoverStarted(
     pid: number,
-    live: { started?: string; parent?: number },
+    live: { started?: string; parent?: number; bornMs?: number },
+    expectedEntry?: unknown,
   ): string | undefined {
     const entry = this.rootEntries.get(pid);
-    if (!entry) return undefined;
+    if (!entry || (expectedEntry !== undefined && entry !== expectedEntry)) return undefined;
     if (entry.started) return entry.started;
     const recovered = entry.recover?.(live);
     if (recovered && this.rootEntries.get(pid) === entry) {

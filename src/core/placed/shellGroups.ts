@@ -207,6 +207,12 @@ export async function claimShellGroup(
   const platform = options.platform ?? hostPlatform();
   if (platform === "win32" && groups.isOpen && !groups.isOpen(owner)) return false;
   if (platform === "win32" && options.isAuthorized && !options.isAuthorized()) return false;
+  const preRootEntries =
+    platform === "win32" && !options.taskRoots
+      ? new Map(
+          [...processRoots.read().keys()].map((rootPid) => [rootPid, processRoots.entryOf(rootPid)]),
+        )
+      : undefined;
   const rows = await (options.read ?? (platform === "win32" ? readWindowsTable : readProcesses))();
   if (!rows) return false;
   const byPid = new Map(rows.map((row) => [row.pid, row]));
@@ -226,12 +232,19 @@ export async function claimShellGroup(
       const liveRoot = byPid.get(rootPid);
       if (!liveRoot || liveRoot.exited || !liveRoot.started) continue;
       if (!options.taskRoots) {
+        const preEntry = preRootEntries?.get(rootPid);
+        if (!preEntry || processRoots.entryOf(rootPid) !== preEntry) continue;
         const expectedBirth =
           processRoots.startedOf(rootPid) ??
-          processRoots.recoverStarted(rootPid, {
-            started: liveRoot.started,
-            parent: liveRoot.parent,
-          });
+          processRoots.recoverStarted(
+            rootPid,
+            {
+              started: liveRoot.started,
+              parent: liveRoot.parent,
+              ...(liveRoot.bornMs !== undefined ? { bornMs: liveRoot.bornMs } : {}),
+            },
+            preEntry,
+          );
         if (!expectedBirth || liveRoot.started !== expectedBirth) continue;
       }
       matchedOwner = true;

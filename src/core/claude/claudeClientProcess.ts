@@ -55,6 +55,7 @@ export function claudeClientSpawn(input: {
   readTable?: typeof readWindowsTable;
 }): NonNullable<Options["spawnClaudeCodeProcess"]> {
   return (options) => {
+    const beforeSpawnMs = Date.now() - 50;
     const child = spawn(options.command, options.args, {
       cwd: options.cwd,
       // The SDK received the session’s already-filtered hostEnv; do not re-add ambient switches or credentials.
@@ -67,21 +68,22 @@ export function claudeClientSpawn(input: {
     if (input.owner !== undefined && child.pid) {
       const pid = child.pid;
       let exited = false;
-      const { release, setStarted } = processRoots.addWithBirth(pid, input.owner, true, (live) =>
+      const matchesSpawn = (live: { started?: string; parent?: number; bornMs?: number }) =>
         !exited &&
         child.exitCode === null &&
         child.signalCode === null &&
-        live.parent === process.pid &&
-        live.started
-          ? live.started
-          : undefined,
+        (live.parent === undefined || live.parent === process.pid) &&
+        (live.bornMs === undefined || live.bornMs >= beforeSpawnMs) &&
+        Boolean(live.started);
+      const { release, setStarted } = processRoots.addWithBirth(pid, input.owner, true, (live) =>
+        matchesSpawn(live) ? live.started : undefined,
       );
       if (hostPlatform() === "win32") {
         void (input.readTable ?? readWindowsTable)()
           .then((rows) => {
             if (exited) return;
             const row = rows?.find((candidate) => candidate.pid === pid && !candidate.exited);
-            if (row?.started) setStarted(row.started);
+            if (row?.started && matchesSpawn(row)) setStarted(row.started);
           })
           .catch(() => {});
       }

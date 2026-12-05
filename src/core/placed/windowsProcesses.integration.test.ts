@@ -266,7 +266,14 @@ try {
   if (preGrand > 0 && !preGrandStarted) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      try { process.kill(preGrand, 0); await new Promise((r) => setTimeout(r, 50)); } catch { preGrand = 0; break; }
+      try {
+        process.kill(preGrand, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch (err) {
+        const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+        if (code === "ESRCH") { preGrand = 0; break; }
+        throw err;
+      }
     }
     if (preGrand > 0) throw new Error("standInApp preGrand remained alive after socket close");
   } else if (preGrand === 0 && !preGrandLaunchError) {
@@ -429,8 +436,22 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
     let started: string | undefined;
     let stopOutcome: ReturnType<typeof terminateWindowsRun> | undefined;
     let grandStillHolds: boolean | null = null;
-    const readyLine = new Promise<string>((resolve) => {
+    const readyLine = new Promise<string>((resolve, reject) => {
       let buf = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error("adoption fixture readiness timed out"));
+        }
+      }, 15_000);
+      child.once("exit", (code) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`adoption leader exited ${code} before readiness`));
+        }
+      });
       child.stdout?.on("data", (d) => {
         buf += d.toString();
         const lines = buf.split(/\r?\n/);
@@ -438,8 +459,18 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
         for (const raw of lines) {
           const line = raw.trim();
           if (line.startsWith("spawn:")) spawnedGrandPid = Number(line.slice(6));
-          else if (line.startsWith("error:")) grandLaunchError = line.slice(6);
-          else if (line.length > 0) resolve(line);
+          else if (line.startsWith("error:")) {
+            grandLaunchError = line.slice(6);
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(`adoption grandchild failed to launch: ${grandLaunchError}`));
+            }
+          } else if (line.length > 0 && !settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(line);
+          }
         }
       });
     });
@@ -695,10 +726,13 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
     const leadSpy = vi
       .spyOn(windowsJobs, "leadOwn")
       .mockImplementation(async (pid, expectedStarted, rows) => {
+        const ranBeforeLead = existsSync(outFile);
         const result = await realLeadOwn(pid, expectedStarted, rows);
-        const payloadRanBeforeRelease = existsSync(outFile);
         const membersAtRelease = result ? (windowsJobs.members()?.get(pid) ?? []) : [];
         const tableAtRelease = result ? await readProcesses() : null;
+        const bashRow = tableAtRelease?.find((r) => r.pid === pid && !r.exited);
+        await new Promise((r) => setTimeout(r, 100));
+        const payloadRanBeforeRelease = ranBeforeLead || existsSync(outFile);
         const verifiedMembers = membersAtRelease.filter((memberPid) => {
           const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
           return Boolean(
@@ -706,6 +740,11 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
               row.jobs?.some((j) => j.group === pid && j.started === result?.started),
           );
         });
+        const bashVerified = Boolean(
+          bashRow?.started?.match(/^win:\d+$/) &&
+            bashRow.jobs?.some((j) => j.group === pid && j.started === result?.started) &&
+            membersAtRelease.includes(pid),
+        );
         leadCheck = {
           pid,
           ...(result?.started ? { started: result.started } : {}),
@@ -716,8 +755,7 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
             result?.adopted &&
               result.started &&
               windowsJobs.started(pid) === result.started &&
-              membersAtRelease.length > 0 &&
-              verifiedMembers.length >= 1,
+              bashVerified,
           ),
         };
         return result;
@@ -779,7 +817,8 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
           await expect
             .poll(() => (alive(grand.pid) ? windowsRunHolds(grand.pid, grand.started) : false))
             .toBe(false);
-        } else if (existsSync(spawnFile)) {
+        } else {
+          expect(existsSync(spawnFile)).toBe(true);
           const spawned = JSON.parse(readFileSync(spawnFile, "utf8")) as {
             pid?: number;
             error?: string;
@@ -854,33 +893,53 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
       expect(existsSync(markerFile)).toBe(false);
 
       // Also verify a cancelled foreground command settles within its cap without promotion
-      // even if a descendant keeps inherited stdout open past killForOwner.
+      // even when a descendant keeps inherited stdout open past killForOwner.
       const exits: string[] = [];
       const capJobs = new JobManager({
         onExit: (ev) => exits.push(ev.jobId),
       });
+      const heldFile = join(dir, "held.json");
+      const holdChildScript = join(dir, "holdChild.js");
+      writeFileSync(
+        holdChildScript,
+        `require("node:fs").writeFileSync(${JSON.stringify(heldFile)}, JSON.stringify({ pid: process.pid }));
+process.stdout.write("held\\n");
+setInterval(() => {}, 1000);
+`,
+      );
       const holdOpen = join(dir, "holdOpen.js");
       writeFileSync(
         holdOpen,
         `const { spawn } = require("node:child_process");
-spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: ["ignore", 1, 2], windowsHide: true });
+spawn(process.execPath, [${JSON.stringify(holdChildScript)}], { detached: true, stdio: ["ignore", 1, 2], windowsHide: true });
 setInterval(() => {}, 1000);
 `,
       );
-      const startedCapAt = Date.now();
       const capRun = capJobs.run({
         ownerId: "task-cap-cancel",
         command: `"${node}" "${holdOpen.replace(/\\/g, "/")}"`,
         cwd: dir,
         capMs: 300,
       });
-      await new Promise((r) => setTimeout(r, 80));
-      capJobs.killForOwner("task-cap-cancel");
-      const capOutcome = await capRun;
-      expect(capOutcome).toMatchObject({ kind: "done", exitCode: null });
-      expect(Date.now() - startedCapAt).toBeLessThan(2000);
-      expect(capJobs.runningJobCount("task-cap-cancel")).toBe(0);
-      expect(exits).toEqual([]);
+      try {
+        await expect.poll(() => existsSync(heldFile), { timeout: 10_000 }).toBe(true);
+        const cancelAt = Date.now();
+        capJobs.killForOwner("task-cap-cancel");
+        const capOutcome = await capRun;
+        expect(capOutcome).toMatchObject({ kind: "done", exitCode: null });
+        expect(Date.now() - cancelAt).toBeLessThan(900);
+        expect(capJobs.runningJobCount("task-cap-cancel")).toBe(0);
+        expect(exits).toEqual([]);
+      } finally {
+        if (existsSync(heldFile)) {
+          const held = JSON.parse(readFileSync(heldFile, "utf8")) as { pid?: number };
+          if (held.pid && alive(held.pid)) {
+            try {
+              process.kill(held.pid);
+            } catch {}
+          }
+        }
+      }
     } finally {
       spy.mockRestore();
     }
@@ -954,6 +1013,8 @@ setInterval(() => {}, 1000);
         liveChild.stdin?.end();
         children.push(liveChild as ChildProcess);
         await expect.poll(() => enteredLead, { timeout: 10_000 }).toBe(true);
+        const pendingBeforeClose = shellGroups.jobsForClose("task-close");
+        expect(pendingBeforeClose.length).toBe(1);
         taskClosed = true;
         const closeReport = await placedLeftovers(
           {
@@ -964,10 +1025,48 @@ setInterval(() => {}, 1000);
           { graceMs: 1_000, shellGroups },
         )("task-close", {});
         expect(closeReport.holders).toBe("checked");
+        expect(
+          closeReport.programs.some(
+            (p) => p.pid === pendingBeforeClose[0]?.group && p.outcome === "ended",
+          ),
+        ).toBe(true);
         releaseGate();
         const [liveCode] = await liveExited;
         expect(liveCode).not.toBe(0);
         expect(existsSync(markerFile)).toBe(false);
+
+        // Separate grant-revocation control while task-revoke remains open:
+        let enteredRevokeLead = false;
+        let releaseRevokeGate!: () => void;
+        const revokeGatePromise = new Promise<void>((resolve) => {
+          releaseRevokeGate = resolve;
+        });
+        leadSpy.mockImplementationOnce(async (pid, expectedStarted, rows) => {
+          enteredRevokeLead = true;
+          const result = await realLeadOwn(pid, expectedStarted, rows);
+          await revokeGatePromise;
+          return result;
+        });
+        const revokeGrant = liveChannel.grant("task-revoke", {});
+        const revokeEnv = withCrewShell(hostEnv(revokeGrant.env), { path: [AXI_BIN] });
+        const revokePrefix = revokeEnv.CLAUDE_CODE_SHELL_PREFIX ?? "";
+        const revokeChild = claudeClientSpawn({ owner: "task-revoke" })({
+          command: bash ?? "bash",
+          args: ["-c", `'${revokePrefix}' 'echo ran > "${markerFile}"'`],
+          cwd: dir,
+          env: revokeEnv,
+          signal: new AbortController().signal,
+        });
+        const revokeExited = once(revokeChild, "exit");
+        revokeChild.stdin?.end();
+        children.push(revokeChild as ChildProcess);
+        await expect.poll(() => enteredRevokeLead, { timeout: 10_000 }).toBe(true);
+        liveChannel.revoke("task-revoke");
+        releaseRevokeGate();
+        const [revokeCode] = await revokeExited;
+        expect(revokeCode).not.toBe(0);
+        expect(existsSync(markerFile)).toBe(false);
+        expect(shellGroups.jobsForClose("task-revoke").length).toBe(1);
 
         // Recovery after null startup read on a live production Claude client:
         const recoverGrant = liveChannel.grant("task-recover", {});

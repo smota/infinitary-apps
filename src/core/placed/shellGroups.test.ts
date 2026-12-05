@@ -407,6 +407,27 @@ describe("a Claude crewmate's shell on Windows", () => {
       release();
     }
 
+    // A pre-spawn table reply cannot pin or authorize a replacement registration that reused the PID.
+    const { release: oldRelease } = processRoots.addWithBirth(pid, "task-old", true, () => birth);
+    let newRelease: (() => void) | undefined;
+    try {
+      const claimedReused = await claimShellGroup(groups, "task-new", WIN_SHELL, {
+        appPid: WIN_APP,
+        platform: "win32",
+        read: async () => {
+          oldRelease();
+          newRelease = processRoots.addWithBirth(pid, "task-new", true, () => birth).release;
+          return winRows(pid);
+        },
+        jobs: { leadOwn: async (_p, s) => ({ started: s ?? WIN_SHELL_BIRTH, adopted: true }) },
+      });
+      expect(claimedReused).toBe(false);
+      expect(processRoots.startedOf(pid)).toBeUndefined();
+    } finally {
+      oldRelease();
+      newRelease?.();
+    }
+
     // An unverified root added without addWithBirth recovery is still refused.
     const unverifiedRelease = processRoots.add(pid, "task-unverified", true);
     try {

@@ -200,13 +200,8 @@ export async function sweepLeftovers(input: LeftoverSweep): Promise<LeftoversRep
   const programs = [...paused, ...endedHolders];
   let holdersStatus: LeftoversReport["holders"] = reading.status;
   const endedOrGone = (program: ProgramOutcome) =>
-    program.outcome === "ended" || program.outcome === "gone";
-  if (
-    input.holders?.ownedGroups?.length &&
-    holdersStatus === "checked" &&
-    endedHolders.length > 0 &&
-    programs.every(endedOrGone)
-  ) {
+    program.outcome === "ended" || program.outcome === "gone" || program.outcome === "killed";
+  if (input.holders?.ownedGroups?.length && endedHolders.length > 0) {
     const post = await findFolderHolders([], input.holders);
     if (post.status !== "checked") {
       holdersStatus = post.status;
@@ -236,7 +231,7 @@ export async function sweepLeftovers(input: LeftoverSweep): Promise<LeftoversRep
                 pid: holder.pid,
                 started: holder.started,
                 name: holder.name,
-                outcome: "stillRunning",
+                outcome: "survived",
               });
             }
           }
@@ -307,7 +302,10 @@ function releaseCheckedJobs(
   if (!shellGroups || report.holders !== "checked") return;
   if (
     ownedGroups.length > 0 &&
-    report.programs.some((program) => program.outcome !== "ended" && program.outcome !== "gone")
+    report.programs.some(
+      (program) =>
+        program.outcome !== "ended" && program.outcome !== "gone" && program.outcome !== "killed",
+    )
   ) {
     return;
   }
