@@ -412,11 +412,17 @@ describe.skipIf(!windows)("the Windows reading of programs", () => {
       } finally {
         server.close();
         for (const socket of sockets) socket.destroy();
+        await expect.poll(() => sockets.size, { timeout: 2_000 }).toBe(0);
         if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill();
           } catch {}
-          await Promise.race([leaderExited, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+          await Promise.race([
+            leaderExited,
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("leader did not exit during cleanup")), 2_000),
+            ),
+          ]);
         }
         await expect
           .poll(
@@ -879,18 +885,20 @@ process.exit(0);
             } catch {}
           }
         }
-        await Promise.race([
-          Promise.all(
+        const settled = await Promise.race([
+          Promise.allSettled(
             spawnedChildren.map((child) =>
               child.exitCode !== null || child.signalCode !== null
                 ? Promise.resolve()
                 : once(child, "exit"),
             ),
           ),
-          new Promise((_, reject) =>
+          new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error("stall child did not exit during cleanup")), 5_000),
           ),
         ]);
+        const rejected = settled.find((item) => item.status === "rejected");
+        expect(rejected).toBeUndefined();
       } finally {
         if (!creatorClosed) closeHandle(creatorJob);
       }
