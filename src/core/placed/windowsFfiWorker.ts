@@ -50,7 +50,7 @@ type WindowsFfiChildProcess = HostChildProcess & {
   unref?: () => void;
 };
 
-const NODE_BOOTSTRAP =
+export const WINDOWS_FFI_NODE_BOOTSTRAP =
   "process.on('disconnect',()=>process.exit(0));process.once('message',m=>{const k=require(m.koffiPath);const p={postMessage:v=>process.send(v),onMessage:fn=>process.on('message',fn)};new Function('port','koffiMod','C',m.source)(p,k,m.constants);});";
 
 function resolveKoffiPath(): string | undefined {
@@ -72,22 +72,28 @@ function resolveKoffiPath(): string | undefined {
 function createNodeProcessSpawner(koffiPath: string): HostChildSpawner {
   return {
     spawn: (): WindowsFfiChildProcess => {
-      const child = spawn(process.execPath, ["-e", NODE_BOOTSTRAP], {
+      const child = spawn(process.execPath, ["-e", WINDOWS_FFI_NODE_BOOTSTRAP], {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
         windowsHide: true,
         env: hostEnv(),
       });
       let exited = false;
-      const stop = (): void => {
+      const exitListeners: ((code: number | null) => void)[] = [];
+      const retire = (code: number | null): void => {
         if (exited) return;
         exited = true;
-        child.kill("SIGKILL");
-      };
-      const exitListeners: ((code: number | null) => void)[] = [];
-      child.once("exit", (code) => {
-        exited = true;
         for (const listener of exitListeners) listener(code);
-      });
+      };
+      const stop = (): void => {
+        if (exited) return;
+        try {
+          if (!child.kill("SIGKILL") && child.pid === undefined) retire(null);
+        } catch {
+          if (child.pid === undefined) retire(null);
+        }
+      };
+      child.once("exit", retire);
+      child.once("error", () => retire(null));
       child.send(
         {
           type: "init",

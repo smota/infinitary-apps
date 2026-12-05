@@ -21,15 +21,6 @@ function parentPort(): Port {
       onMessage: (listener) => electronPort.on("message", (event) => listener(event.data)),
     };
   }
-  if (process.send) {
-    const send = process.send.bind(process);
-    return {
-      postMessage: (message) => {
-        send(message);
-      },
-      onMessage: (listener) => process.on("message", (message) => listener(message)),
-    };
-  }
   throw new Error("the Windows FFI process has no parent to answer");
 }
 

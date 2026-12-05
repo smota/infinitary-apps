@@ -18,10 +18,13 @@ export function createWindowsFfiProcessSpawner(entryPath: string): HostChildSpaw
       });
       let exited = false;
       const exitListeners: ((code: number | null) => void)[] = [];
-      child.once("exit", (code) => {
+      const retire = (code: number | null): void => {
+        if (exited) return;
         exited = true;
         for (const listener of exitListeners) listener(code);
-      });
+      };
+      child.once("exit", retire);
+      child.once("error", () => retire(null));
       return {
         get pid() {
           return child.pid;
@@ -34,7 +37,8 @@ export function createWindowsFfiProcessSpawner(entryPath: string): HostChildSpaw
           exitListeners.push(listener);
         },
         kill: () => {
-          if (!exited) child.kill();
+          if (exited) return;
+          if (!child.kill() && child.pid === undefined) retire(null);
         },
       };
     },

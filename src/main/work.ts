@@ -230,7 +230,6 @@ export function runWorkMode(args: readonly string[], mainDir: string): void {
     windowsFfiWorker.configureSpawner(
       createWindowsFfiProcessSpawner(join(mainDir, "windowsFfiProcess.js")),
     );
-    app.once("will-quit", () => windowsFfiWorker.dispose());
   }
   void runCli(args, {
     version: app.getVersion(),
@@ -322,6 +321,7 @@ export function runWorkMode(args: readonly string[], mainDir: string): void {
       return 1;
     })
     .then((code) => {
+      if (hostPlatform() === "win32") windowsFfiWorker.dispose();
       ending = true;
       // What it said reaches the Terminal before the process ends.
       process.stdout.write("", () => app.exit(code));
