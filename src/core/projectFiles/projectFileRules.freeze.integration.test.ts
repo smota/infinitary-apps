@@ -281,8 +281,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
       const targetIndex = args.indexOf("-C");
       const targetDir = targetIndex >= 0 ? args[targetIndex + 1] : undefined;
       if (targetDir === stalled.path && expiredAttemptAborted) {
-        const kind = options.signal ? attemptKind.get(options.signal) : "direct";
-        if (kind !== "retry" && kind !== "direct") {
+        const kind = options.signal ? attemptKind.get(options.signal) : undefined;
+        if (kind !== "retry") {
           stalledSpawnsAfterAbort += 1;
         }
       }
@@ -508,8 +508,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
     let advanceOnRevList = false;
     let abortOnSettingsRevList: AbortController | undefined;
     vi.spyOn(gitProcess, "runGitProcess").mockImplementation((file, args, options) => {
-      if (advanceOnRevList && args.includes("rev-list")) {
-        // Advance clock past `once` rule deadline while history is awaited.
+      if (
+        advanceOnRevList &&
+        args.includes("rev-list") &&
+        args.includes(".infinitary/settings.json")
+      ) {
+        // Advance clock past `once` rule deadline while later settings history is awaited.
         nowMs = Date.parse("2026-12-05T10:10:00Z");
       }
       if (
@@ -607,20 +611,27 @@ describe("ProjectFileRules minute-pass stalls", () => {
       now: () => Date.parse("2026-12-05T10:00:00Z"),
     });
 
-    let firstSteadyHeadSeen: (() => void) | undefined;
-    const steadyHeadWait = new Promise<void>((resolve) => {
-      firstSteadyHeadSeen = resolve;
+    let secondSweepStarted: (() => void) | undefined;
+    const secondSweepWait = new Promise<void>((resolve) => {
+      secondSweepStarted = resolve;
     });
-    let firstHeads = 0;
+    let secondHeads = 0;
+    let oldSweepSignal: AbortSignal | undefined;
+    let secondSweepSignal: AbortSignal | undefined;
     const reader = new ProjectFileRules({
       scheduler,
       repositories: () => [first, second],
       projectOf: (repoId) => ({ id: `p-${repoId}`, key: repoId.toUpperCase(), name: repoId }),
       head: async (repoDir, fetch, signal) => {
         const sha = (await workspace.dispatchBase(repoDir, "origin", { fetch, signal })).sha;
-        if (repoDir === first.path) {
-          firstHeads += 1;
-          if (firstHeads === 2) firstSteadyHeadSeen?.();
+        if (repoDir === second.path && signal) {
+          secondHeads += 1;
+          if (secondHeads === 1) {
+            oldSweepSignal = signal;
+            secondSweepStarted?.();
+          } else {
+            secondSweepSignal = signal;
+          }
         }
         return sha;
       },
@@ -631,8 +642,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
     });
     cleanups.push(() => reader.stop());
 
-    // Warm both repositories first so the next tick hits the fast steady-state path (< 5 ms)
-    // and enters the 50 ms pacing timer before `second`.
+    // Warm both repositories first so the next tick reaches `second` and enters the 50 ms
+    // `paceBackgroundGit` timer between `ls-tree` and `cat-file`.
     await reader.read(first.id, { fetch: false });
     await reader.read(second.id, { fetch: false });
     const nextSecondSha = await commitRule(second.path, 17, 60, "Updated second prompt.");
@@ -640,10 +651,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
     second.sha = nextSecondSha;
 
     reader.tick();
-    await steadyHeadWait;
-    // Wait 10 ms so `drainStagger` is inside `second`'s 50 ms `paceBackgroundGit` timer, then stop().
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await secondSweepWait;
+    // Wait 15 ms so `second` is inside its `cat-file` pacing timer, then stop().
+    await new Promise((resolve) => setTimeout(resolve, 15));
     reader.stop();
+    expect(oldSweepSignal?.aborted).toBe(true);
+    expect(scheduler.fileRules(second.id)[0]?.source?.commit).not.toBe(nextSecondSha);
     reader.tick();
     await expect
       .poll(() => scheduler.fileRules(second.id)[0]?.source?.commit, {
@@ -651,5 +664,8 @@ describe("ProjectFileRules minute-pass stalls", () => {
         interval: 25,
       })
       .toBe(nextSecondSha);
+    expect(secondSweepSignal).toBeDefined();
+    expect(secondSweepSignal).not.toBe(oldSweepSignal);
+    expect(secondSweepSignal?.aborted).toBe(false);
   });
 });

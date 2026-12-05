@@ -12,6 +12,7 @@ import {
 import type { Scheduler } from "../orchestrator/scheduler";
 import type { TypedWake } from "../orchestrator/wakes";
 import type { ScheduleRecord } from "../storage/scheduleStore";
+import { withBackgroundGitGate } from "../workspace/gitProcess";
 import { projectFaultWords } from "./faultWords";
 import { commitsLanded, commitsTouching, readProjectFolder } from "./readFolder";
 
@@ -115,6 +116,7 @@ export class ProjectFileRules {
   private unregister: (() => void) | undefined;
   private staggerTimer: ReturnType<typeof setTimeout> | undefined;
   private staggerResolve: (() => void) | undefined;
+  private activeSweepController: AbortController | undefined;
   private readonly staggerPending = new Set<string>();
   private readonly slowInFlight = new Map<
     string,
@@ -176,6 +178,7 @@ export class ProjectFileRules {
         // Skip repositories that already have an active read or an isolated slow retry.
         if (this.readings.get(repoId)?.running || this.slowInFlight.has(repoId)) continue;
         const controller = new AbortController();
+        this.activeSweepController = controller;
         const timeoutMs = this.options.staggerTimeoutMs ?? STAGGER_STEP_TIMEOUT_MS;
         let timedOut = false;
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -204,6 +207,7 @@ export class ProjectFileRules {
         } finally {
           clearTimeout(stepTimeout);
           if (graceTimer !== undefined) clearTimeout(graceTimer);
+          if (this.activeSweepController === controller) this.activeSweepController = undefined;
         }
         if (timedOut && generation === this.staggerGeneration && !this.slowInFlight.has(repoId)) {
           void this.runSlowRetry(repoId, generation);
@@ -278,13 +282,12 @@ export class ProjectFileRules {
       if (
         generation !== this.staggerGeneration ||
         entry.controller.signal.aborted ||
+        this.readings.get(repoId)?.running ||
         !this.options.repositories().some((repo) => repo.id === repoId)
       ) {
         return;
       }
-      const run = this.read(repoId, { fetch: false, signal: entry.controller.signal });
-      entry.run = run;
-      await run;
+      await this.read(repoId, { fetch: false, signal: entry.controller.signal });
     } catch {
       // Aborted or failed retries leave existing applied rules intact.
     } finally {
@@ -306,6 +309,8 @@ export class ProjectFileRules {
     this.staggerGeneration += 1;
     this.staggerDraining = false;
     this.staggerPending.clear();
+    this.activeSweepController?.abort();
+    this.activeSweepController = undefined;
     for (const entry of this.slowInFlight.values()) entry.controller.abort();
     this.slowInFlight.clear();
     if (this.staggerTimer !== undefined) {
@@ -423,7 +428,12 @@ export class ProjectFileRules {
       reading.again = again;
       return again.done;
     }
-    const run = this.readOnce(repoId, reading, ask.fetch, ask.signal)
+    const runBody = () => this.readOnce(repoId, reading, ask.fetch, ask.signal);
+    const run = (
+      ask.signal
+        ? withBackgroundGitGate(() => this.paceBackgroundGit(ask.signal), runBody)
+        : runBody()
+    )
       .catch(() => {
         // An unreadable folder or default branch changes nothing; the rules
         // keep what they last applied, and a due rule runs it.
@@ -433,6 +443,10 @@ export class ProjectFileRules {
         if (reading.running === run) reading.running = undefined;
       });
     reading.running = run;
+    const slowEntry = ask.signal ? this.slowInFlight.get(repoId) : undefined;
+    if (slowEntry && slowEntry.controller.signal === ask.signal) {
+      slowEntry.run = run;
+    }
     return run;
   }
 
@@ -453,14 +467,12 @@ export class ProjectFileRules {
   ): Promise<void> {
     const repo = this.options.repositories().find((each) => each.id === repoId);
     if (!repo || signal?.aborted) return;
-    await this.paceBackgroundGit(signal);
     const head = await this.options.head(repo.path, fetch, signal);
     if (signal?.aborted) return;
     if (head === reading.head && reading.pending.size === 0 && !reading.settingsPending) {
       this.followProject(repoId);
       return;
     }
-    await this.paceBackgroundGit(signal);
     const folder = parseProjectFolder(await readProjectFolder(repo.path, head, signal), {
       zone: this.options.zone(),
     });
@@ -561,7 +573,17 @@ export class ProjectFileRules {
             },
           });
         } else {
-          pending.set(key, { commit: head, rule });
+          ruleOps.push({
+            rule,
+            run: () => {
+              const latest = current(key);
+              if (isExpiredOnce(rule, latest)) {
+                faults.push({ kind: "passed", path: rule.paths[0] });
+                return;
+              }
+              pending.set(key, { commit: head, rule });
+            },
+          });
         }
       } catch (caught) {
         if (signal?.aborted) throw caught;
@@ -613,14 +635,13 @@ export class ProjectFileRules {
     for (const op of ruleOps) {
       try {
         op.run();
-      } catch {
-        if (op.rule) {
-          faults.push(
-            isExpiredOnce(op.rule, current(op.rule.key))
-              ? { kind: "passed", path: op.rule.paths[0] }
-              : { kind: "invalid", path: op.rule.paths[0], field: "when" },
-          );
-        }
+      } catch (caught) {
+        if (!op.rule) throw caught;
+        faults.push(
+          isExpiredOnce(op.rule, current(op.rule.key))
+            ? { kind: "passed", path: op.rule.paths[0] }
+            : { kind: "invalid", path: op.rule.paths[0], field: "when" },
+        );
       }
     }
     settingsOutcome.commit();
@@ -731,7 +752,6 @@ export class ProjectFileRules {
     signal?: AbortSignal,
   ): Promise<boolean> {
     if (!from || signal?.aborted) return false;
-    await this.paceBackgroundGit(signal);
     const touching = await commitsTouching(repoDir, from, head, paths, signal);
     if (!touching) return false;
     if (touching.length === 0) return true;
@@ -749,7 +769,6 @@ export class ProjectFileRules {
       if (signal?.aborted) throw signal.reason;
       let landed = this.landed.get(sha);
       if (!landed) {
-        await this.paceBackgroundGit(signal);
         const read = await commitsLanded(repoDir, sha, signal);
         if (!read) continue;
         landed = read;

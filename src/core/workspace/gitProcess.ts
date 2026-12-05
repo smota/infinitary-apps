@@ -1,5 +1,19 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { hostPlatform } from "../platform";
+
+const backgroundGitGate = new AsyncLocalStorage<() => Promise<void>>();
+
+/**
+ * Runs `fn` with a pacing gate invoked before every `runGitProcess` launch
+ * inside its async context, leaving direct/non-background callers unpaced.
+ */
+export function withBackgroundGitGate<T>(
+  gate: () => Promise<void>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return backgroundGitGate.run(gate, fn);
+}
 
 /**
  * One git process the host runs (`git.ts`), and its output: the whole of
@@ -18,7 +32,7 @@ import { hostPlatform } from "../platform";
  * detached maintenance does, is not stopped. Windows has no process group
  * to signal: there a stop ends git alone, as before.
  */
-export function runGitProcess(
+export async function runGitProcess(
   file: string,
   args: readonly string[],
   options: {
@@ -28,6 +42,10 @@ export function runGitProcess(
     signal?: AbortSignal;
   },
 ): Promise<string> {
+  const gate = backgroundGitGate.getStore();
+  if (gate) {
+    await gate();
+  }
   const { maxBuffer, timeoutMs, signal } = options;
   const cmd = [file, ...args].join(" ");
   const ownGroup = (Boolean(timeoutMs) || signal !== undefined) && hostPlatform() !== "win32";
