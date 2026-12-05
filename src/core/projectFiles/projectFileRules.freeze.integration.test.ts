@@ -1262,7 +1262,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
       }
 
       // Prime runner lastSpawnAt so the next call enters the pace queue (`waitMs > 0`),
-      // then delay IPC cancel delivery (150ms > 40ms pace) so only the out-of-band
+      // then delay IPC cancel delivery (650ms > 500ms pace) so only the out-of-band
       // Windows cancellation event prevents child spawn at the launch boundary.
       await gitProcess.withBackgroundGitGate(
         async () => {},
@@ -1282,12 +1282,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
       gitProcess.setGitProcessLaunchObserver(undefined, (args) => {
         if (args.includes(delayCanaryFile)) markDelayQueued();
       });
-      gitProcess.setGitWorkerCancelIpcDelayForTest(150);
+      gitProcess.setGitWorkerCancelIpcDelayForTest(650);
       try {
         const delayCall = gitProcess.withBackgroundGitGate(
           {
             wait: async () => {},
-            paceMs: () => 40,
+            paceMs: () => 500,
           },
           () =>
             gitProcess.runGitProcess(
@@ -1306,7 +1306,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
           name: "AbortError",
           cause: delayReason,
         });
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 60));
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 550));
         expect(existsSync(delayCanaryFile)).toBe(false);
       } finally {
         gitProcess.setGitWorkerCancelIpcDelayForTest(0);
@@ -1512,11 +1512,12 @@ describe("ProjectFileRules minute-pass stalls", () => {
       .toBe(true);
   });
 
-  it.runIf(process.platform === "win32")(
+  it.runIf(process.platform === "win32" && process.env.INFINITARY_BUILT_APP_PROBE === "1")(
     "runs startup and minute-sweep no-fetch project-file checks through the disposable Electron app runner",
     async () => {
       expect(existsSync(resolve("out/main/gitProcess.js"))).toBe(true);
       const repo = await makeRepo(25, false);
+      const localSha = repo.sha;
       // Point origin at a nonexistent local path so any `git fetch` fails immediately.
       await git(repo.path, ["remote", "set-url", "origin", join(repo.path, ".missing-origin")]);
 
@@ -1563,36 +1564,83 @@ describe("ProjectFileRules minute-pass stalls", () => {
         await app1.close();
       }
 
-      const app2 = await launchApp({ userDataDir, homeDir, withMockProvider: true, env: gitEnv });
+      // Advance refs/remotes/origin/main to sha1 while keeping HEAD at localSha so startup
+      // cannot pass with a retained Check 25 or by reading local HEAD.
+      const sha1 = await commitRule(repo.path, 26, 60, "Startup rule 26.");
+      await git(repo.path, ["update-ref", "refs/remotes/origin/main", sha1]);
+      await git(repo.path, ["reset", "--hard", localSha]);
+
+      const runnerLogFile = join(scratchDir("infinitary-e2e-runner-log-"), "launches.jsonl");
+      const readRunnerLog = () =>
+        existsSync(runnerLogFile)
+          ? readFileSync(runnerLogFile, "utf8")
+              .trim()
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .map(
+                (line) => JSON.parse(line) as { pid?: number; inWorker?: boolean; args: string[] },
+              )
+          : [];
+
+      const app2 = await launchApp({
+        userDataDir,
+        homeDir,
+        withMockProvider: true,
+        env: { ...gitEnv, INFINITARY_GIT_RUNNER_LOG: runnerLogFile },
+      });
       try {
-        // Startup tick must read Check 25 from sha1 without fetch.
+        // Startup tick must adopt Check 26 from sha1 via the Windows runner without fetch.
         await waitUntil(
           async () => {
             const res = await app2.page.evaluate(() => window.infinitary.automation.list());
             const rules = Array.isArray(res)
               ? res
-              : ((res as { rules?: Array<{ name: string }> }).rules ?? []);
-            return rules.some((rule) => rule.name === "Check 25");
+              : ((res as { rules?: Array<{ name: string; source?: { commit: string } }> }).rules ??
+                []);
+            return rules.some((rule) => rule.name === "Check 26" && rule.source?.commit === sha1);
           },
-          20_000,
-          "Check 25 adopted at startup",
+          25_000,
+          "Check 26 adopted from sha1 at startup",
         );
+        const startupLaunches = readRunnerLog();
+        expect(
+          startupLaunches.some(
+            (entry) =>
+              entry.inWorker === true &&
+              typeof entry.pid === "number" &&
+              entry.args.includes(repo.path),
+          ),
+        ).toBe(true);
+        expect(startupLaunches.some((entry) => entry.args.includes("fetch"))).toBe(false);
 
-        // Advance origin/main to sha2 and wait for the real 60s minute sweep to pick up Check 26.
-        const sha2 = await commitRule(repo.path, 26, 60, "Inspect repo 26.");
+        // Advance refs/remotes/origin/main to sha2 while keeping HEAD at localSha, and wait
+        // for the real 60s minute sweep to adopt Check 27 from sha2.
+        const sha2 = await commitRule(repo.path, 27, 60, "Minute sweep rule 27.");
         await git(repo.path, ["update-ref", "refs/remotes/origin/main", sha2]);
+        await git(repo.path, ["reset", "--hard", localSha]);
 
         await waitUntil(
           async () => {
             const res = await app2.page.evaluate(() => window.infinitary.automation.list());
             const rules = Array.isArray(res)
               ? res
-              : ((res as { rules?: Array<{ name: string }> }).rules ?? []);
-            return rules.some((rule) => rule.name === "Check 26");
+              : ((res as { rules?: Array<{ name: string; source?: { commit: string } }> }).rules ??
+                []);
+            return rules.some((rule) => rule.name === "Check 27" && rule.source?.commit === sha2);
           },
           80_000,
-          "Check 26 adopted on minute sweep",
+          "Check 27 adopted from sha2 on minute sweep",
         );
+        const sweepLaunches = readRunnerLog().slice(startupLaunches.length);
+        expect(
+          sweepLaunches.some(
+            (entry) =>
+              entry.inWorker === true &&
+              typeof entry.pid === "number" &&
+              entry.args.includes(repo.path),
+          ),
+        ).toBe(true);
+        expect(sweepLaunches.some((entry) => entry.args.includes("fetch"))).toBe(false);
       } finally {
         await app2.close();
       }

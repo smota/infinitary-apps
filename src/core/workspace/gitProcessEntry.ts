@@ -5,6 +5,7 @@ import { runDirectSubprocess, type SubprocessErrorPayload } from "./gitSubproces
 const require = createRequire(import.meta.url);
 const SYNCHRONIZE = 0x00100000;
 const WAIT_OBJECT_0 = 0;
+const WAIT_TIMEOUT = 0x00000102;
 
 type WindowsCancelEventApi = {
   openEvent: (access: number, inherit: number, name: string) => unknown;
@@ -61,7 +62,8 @@ export type GitRunnerReply =
   | { queued: number }
   | { launched: number; at: number }
   | { id: number; stdout: string }
-  | { id: number; error: SubprocessErrorPayload };
+  | { id: number; error: SubprocessErrorPayload }
+  | { id: number; workerFailure: string };
 
 type Port = {
   send: (message: GitRunnerReply) => void;
@@ -99,6 +101,7 @@ function parentPort(): Port {
 
 const port = parentPort();
 const active = new Map<number, () => void>();
+const pendingIds = new Set<number>();
 const cancelledIds = new Set<number>();
 let lastSpawnAt = 0;
 let paceQueue = Promise.resolve();
@@ -119,7 +122,9 @@ function abortPayload(): SubprocessErrorPayload {
 port.listen((msg) => {
   if (!msg) return;
   if ("cancel" in msg) {
-    cancelledIds.add(msg.cancel);
+    if (pendingIds.has(msg.cancel)) {
+      cancelledIds.add(msg.cancel);
+    }
     const cancel = active.get(msg.cancel);
     if (cancel) cancel();
     return;
@@ -151,22 +156,32 @@ port.listen((msg) => {
     }
   };
   if (cancelEventName && !cancelEventHandle) {
-    // Fail closed when out-of-band cancellation state cannot be opened.
+    // Fail closed with a typed worker failure when out-of-band cancellation state cannot be opened.
     cancelledIds.delete(id);
-    port.send({ id, error: abortPayload() });
+    port.send({ id, workerFailure: "Failed to open Windows cancellation event for Git runner" });
     return;
   }
-  const isCancelled = () =>
-    cancelledIds.has(id) ||
-    (cancelEventHandle !== null &&
-      cancelApi !== null &&
-      cancelApi.waitForSingleObject(cancelEventHandle, 0) === WAIT_OBJECT_0);
-  if (isCancelled()) {
+  const readCancelEventState = (): "ok" | "cancelled" | "failed" => {
+    if (cancelEventHandle === null || cancelApi === null) return "ok";
+    const state = cancelApi.waitForSingleObject(cancelEventHandle, 0);
+    if (state === WAIT_OBJECT_0) return "cancelled";
+    if (state === WAIT_TIMEOUT) return "ok";
+    return "failed";
+  };
+  const initialEventState = readCancelEventState();
+  if (initialEventState === "failed") {
+    closeCancelEvent();
+    cancelledIds.delete(id);
+    port.send({ id, workerFailure: "Failed to read Windows cancellation event for Git runner" });
+    return;
+  }
+  if (initialEventState === "cancelled" || cancelledIds.has(id)) {
     closeCancelEvent();
     cancelledIds.delete(id);
     port.send({ id, error: abortPayload() });
     return;
   }
+  pendingIds.add(id);
 
   paceQueue = paceQueue.then(
     () =>
@@ -180,8 +195,21 @@ port.listen((msg) => {
 
         const startRun = () => {
           active.delete(id);
-          if (isCancelled()) {
+          const eventState = readCancelEventState();
+          if (eventState === "failed") {
             closeCancelEvent();
+            pendingIds.delete(id);
+            cancelledIds.delete(id);
+            port.send({
+              id,
+              workerFailure: "Failed to read Windows cancellation event for Git runner",
+            });
+            releaseSlot();
+            return;
+          }
+          if (eventState === "cancelled" || cancelledIds.has(id)) {
+            closeCancelEvent();
+            pendingIds.delete(id);
             cancelledIds.delete(id);
             port.send({ id, error: abortPayload() });
             releaseSlot();
@@ -205,6 +233,7 @@ port.listen((msg) => {
               settled = true;
               closeCancelEvent();
               active.delete(id);
+              pendingIds.delete(id);
               cancelledIds.delete(id);
               releaseSlot();
               port.send(

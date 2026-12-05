@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fork, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -407,7 +407,14 @@ function ensureGitRunner(): GitRunnerHandle {
   const spawner = registeredRunnerSpawner ?? createNodeFallbackSpawner();
   let runner: GitRunnerProcess;
   try {
-    runner = spawner.spawn();
+    const rawRunner = spawner.spawn();
+    runner = {
+      ...rawRunner,
+      postMessage: (message) => {
+        if ("id" in message) dispatchObserverForTest?.(message.args);
+        rawRunner.postMessage(message);
+      },
+    };
   } catch (caught) {
     terminateAndCloseWindowsJob(jobHandle);
     throw new GitWorkerFailureError(caught instanceof Error ? caught.message : String(caught));
@@ -449,6 +456,17 @@ function ensureGitRunner(): GitRunnerHandle {
       const entry = pending.get(reply.launched);
       if (entry) {
         launchObserver?.(entry.args, entry.signal, reply.at, true);
+        const runnerLog = process.env.INFINITARY_GIT_RUNNER_LOG;
+        if (runnerLog) {
+          try {
+            appendFileSync(
+              runnerLog,
+              `${JSON.stringify({ pid: handle.pid, inWorker: true, at: reply.at, args: entry.args })}\n`,
+            );
+          } catch {
+            // Best-effort test diagnostic log.
+          }
+        }
       }
       return;
     }
@@ -458,6 +476,10 @@ function ensureGitRunner(): GitRunnerHandle {
     closeWindowsHandle(entry.cancelEventHandle);
     entry.cancelEventHandle = undefined;
     if (entry.onAbort) entry.signal?.removeEventListener("abort", entry.onAbort);
+    if ("workerFailure" in reply) {
+      entry.reject(new GitWorkerFailureError(reply.workerFailure));
+      return;
+    }
     if ("stdout" in reply) {
       entry.resolve(reply.stdout);
       return;
@@ -574,7 +596,6 @@ async function runGitInWindowsWorker(
     handle.pending.set(id, { args, cmd, cancelEventHandle, signal, onAbort, resolve, reject });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      dispatchObserverForTest?.(args);
       handle.runner.postMessage({
         id,
         file,
@@ -583,7 +604,8 @@ async function runGitInWindowsWorker(
         maxBuffer,
         timeoutMs,
         ...(cancelEventName ? { cancelEventName } : {}),
-        observeLaunch: launchObserver !== undefined,
+        observeLaunch:
+          launchObserver !== undefined || Boolean(process.env.INFINITARY_GIT_RUNNER_LOG),
         observeQueue: queuedObserver !== undefined,
         paceMs,
       });

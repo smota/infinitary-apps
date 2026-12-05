@@ -10,6 +10,8 @@ const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
 const REPO_FORMAT_VERSION_PATTERN =
   /^\s*repositoryformatversion(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
+const CORE_BARE_PATTERN = /^\s*bare(?:\s*=\s*([^#;]*?)\s*(?:[#;].*)?|\s*(?:[#;].*)?)$/i;
+const GIT_BOOLEAN_PATTERN = /^(?:true|yes|on|1|false|no|off|0)$/i;
 const CONFIG_ASSIGNMENT_PATTERN =
   /^\s*[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*(?:"[^"\\]*"|[^"\\#;]*?)\s*)?(?:[#;].*)?$/;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
@@ -250,6 +252,11 @@ function parseRemoteNames(config: string): Set<string> | undefined {
     if (inCore) {
       const versionMatch = line.match(REPO_FORMAT_VERSION_PATTERN);
       if (versionMatch && versionMatch[1]?.trim() !== "0") return undefined;
+      const bareMatch = line.match(CORE_BARE_PATTERN);
+      if (bareMatch && bareMatch[1] !== undefined) {
+        const rawBare = bareMatch[1].trim().replace(/^"(.*)"$/, "$1");
+        if (!GIT_BOOLEAN_PATTERN.test(rawBare)) return undefined;
+      }
     }
     if (currentRemote && REMOTE_URL_PATTERN.test(line)) {
       names.add(currentRemote);

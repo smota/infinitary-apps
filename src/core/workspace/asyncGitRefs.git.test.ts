@@ -809,8 +809,6 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       const packedPath = join(fifoRepo, ".git", "packed-refs");
       rmSync(packedPath, { force: true });
       await execFileAsync("mkfifo", [packedPath]);
-      let settledBeforeWriter = false;
-      let fastResult: unknown = "pending";
       const moduleUrl = pathToFileURL(resolve("src/core/workspace/asyncGitRefs.ts")).href;
       const script = [
         `import { tryResolveDispatchBaseFast } from ${JSON.stringify(moduleUrl)};`,
@@ -831,21 +829,21 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       readerProc.stderr?.on("data", (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
       });
-      let exited = false;
-      const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+      let closed = false;
+      const closePromise = new Promise<number | null>((resolveClose, rejectClose) => {
         readerProc.once("error", (err) => {
-          exited = true;
-          rejectExit(err);
+          closed = true;
+          rejectClose(err);
         });
-        readerProc.once("exit", (code) => {
-          exited = true;
-          resolveExit(code);
+        readerProc.once("close", (code) => {
+          closed = true;
+          resolveClose(code);
         });
       });
       let unblockTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const exitCode = await Promise.race([
-          exitPromise,
+          closePromise,
           new Promise<never>((_resolve, reject) => {
             unblockTimer = setTimeout(
               () => reject(new Error("FIFO fast-path read blocked instead of deferring")),
@@ -854,15 +852,12 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
           }),
         ]);
         expect(exitCode, stderr).toBe(0);
-        settledBeforeWriter = true;
-        fastResult = (JSON.parse(stdout) as { res: unknown }).res ?? undefined;
-        expect(settledBeforeWriter).toBe(true);
-        expect(fastResult).toBeUndefined();
+        expect(JSON.parse(stdout)).toEqual({ res: null });
       } finally {
         if (unblockTimer) clearTimeout(unblockTimer);
-        if (!exited) {
+        if (!closed) {
           readerProc.kill("SIGKILL");
-          await exitPromise.catch(() => {});
+          await closePromise.catch(() => {});
         }
       }
     }
@@ -904,6 +899,24 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
     await expect(
       workspace.dispatchBase(badSectionCfg, "origin", { fetch: false }),
     ).rejects.toThrow();
+
+    // Invalid boolean value for core.bare after valid [remote "origin"] must defer to Git.
+    const { clone: badBareCfg, sha: badBareSha } = await initRemoteAndClone("main");
+    await git(badBareCfg, ["pack-refs", "--all"]);
+    const badBareSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badBareCfg, badBareSha)
+        : undefined;
+    appendFileSync(join(badBareCfg, ".git", "config"), "\n[core]\n\tbare = bananas\n");
+    if (badBareSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badBareCfg, "origin", {
+          objectsKey: badBareSnap.objectsKey,
+          oids: new Map([[badBareSha, badBareSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(badBareCfg, "origin", { fetch: false })).rejects.toThrow();
 
     // Malformed packed-refs line must defer rather than skipping.
     const { clone: badPack, sha: badPackSha } = await initRemoteAndClone("main");
