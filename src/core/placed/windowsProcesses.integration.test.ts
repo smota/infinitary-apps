@@ -223,6 +223,7 @@ await new Promise((res) => ownerServer.listen(0, "127.0.0.1", res));
 const ownerAddr = ownerServer.address();
 const ownerPort = typeof ownerAddr === "object" && ownerAddr ? ownerAddr.port : 0;
 const preChild = spawn(process.execPath, ["-e", "const c=require('node:child_process').spawn(process.execPath,[" + JSON.stringify(preGrandScript) + "," + JSON.stringify(String(ownerPort)) + "],{detached:true,stdio:['ignore','pipe','ignore'],windowsHide:true});c.once('spawn',()=>console.log('spawn:'+c.pid));c.once('error',(e)=>console.log('error:'+e.message));let b='';c.stdout.on('data',d=>{b+=d.toString();if(b.includes(String.fromCharCode(10))){console.log(b.trim());c.stdout.destroy();}});process.stdin.resume();process.stdin.on('end',()=>process.exit(0));"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+const exited = once(preChild, "exit").catch(() => undefined);
 let preGrand = 0;
 let preGrandStarted = "";
 let preGrandLaunchError = "";
@@ -233,6 +234,9 @@ try {
     const timer = setTimeout(() => {
       if (!settled) { settled = true; rej(new Error("standInApp preGrand readiness timed out")); }
     }, 10000);
+    preChild.once("error", (err) => {
+      if (!settled) { settled = true; clearTimeout(timer); rej(err); }
+    });
     preChild.stdout.on("data", (d) => {
       out += d.toString();
       const lines = out.split(/\\r?\\n/);
@@ -256,7 +260,6 @@ try {
   preGrand = Number(prePidStr);
   preGrandStarted = preBirth ?? "";
   const preStarted = await windowsJobs.lead(preChild.pid);
-  const exited = once(preChild, "exit");
   preChild.stdin.end();
   await exited;
   const checkJobs = new WindowsJobs();
@@ -759,6 +762,15 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
           gateHolders?.status === "checked"
             ? gateHolders.holders.filter((h) => /bash/i.test(h.name))
             : [];
+        const innerBashHolders = bashHolders.filter((bh) => bh.pid !== pid);
+        const gateReaders =
+          innerBashHolders.length > 0
+            ? innerBashHolders
+            : bashHolders.filter(
+                (bh) =>
+                  bh.pid === pid &&
+                  !(tableAtRelease ?? []).some((r) => !r.exited && r.parent === pid),
+              );
         const verifiedMembers = membersAtRelease.filter((memberPid) => {
           const row = tableAtRelease?.find((r) => r.pid === memberPid && !r.exited);
           return Boolean(
@@ -767,13 +779,14 @@ c.once('error', (e) => { fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.str
           );
         });
         const bashVerified =
-          bashHolders.length > 0 &&
-          bashHolders.every((bh) => {
+          gateReaders.length > 0 &&
+          gateReaders.every((bh) => {
             const row = tableAtRelease?.find((r) => r.pid === bh.pid && !r.exited);
             return Boolean(
               bh.started.match(/^win:\d+$/) &&
+                row?.started === bh.started &&
                 membersAtRelease.includes(bh.pid) &&
-                row?.jobs?.some((j) => j.group === pid && j.started === result?.started),
+                row.jobs?.some((j) => j.group === pid && j.started === result?.started),
             );
           });
         leadCheck = {
@@ -948,16 +961,20 @@ setInterval(() => {}, 1000);
 `,
       );
       const openFile = join(dir, "open.json");
+      const holdSpawnFile = join(dir, "hold.spawn.json");
       const holdOpen = join(dir, "holdOpen.js");
       writeFileSync(
         holdOpen,
         `const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:net").connect(${capOwner.port}, "127.0.0.1");
 os.on("end", () => process.exit(0));
 os.on("close", () => process.exit(0));
 os.on("error", () => process.exit(0));
-require("node:fs").writeFileSync(${JSON.stringify(openFile)}, JSON.stringify({ pid: process.pid }));
-spawn(process.execPath, [${JSON.stringify(holdChildScript)}], { detached: true, stdio: ["ignore", 1, 2], windowsHide: true });
+fs.writeFileSync(${JSON.stringify(openFile)}, JSON.stringify({ pid: process.pid }));
+const c = spawn(process.execPath, [${JSON.stringify(holdChildScript)}], { detached: true, stdio: ["ignore", 1, 2], windowsHide: true });
+c.once("spawn", () => fs.writeFileSync(${JSON.stringify(holdSpawnFile)}, JSON.stringify({ pid: c.pid })));
+c.once("error", (e) => fs.writeFileSync(${JSON.stringify(holdSpawnFile)}, JSON.stringify({ error: e.message })));
 setInterval(() => {}, 1000);
 `,
       );
@@ -1000,11 +1017,13 @@ setInterval(() => {}, 1000);
         if (prevSystemRoot === undefined) delete process.env.SystemRoot;
         else process.env.SystemRoot = prevSystemRoot;
         await closeOwnerSockets(capOwner, capSockets);
-        for (const f of [heldFile, openFile]) {
+        for (const f of [heldFile, openFile, holdSpawnFile]) {
           if (existsSync(f)) {
-            const info = JSON.parse(readFileSync(f, "utf8")) as { pid?: number };
+            const info = JSON.parse(readFileSync(f, "utf8")) as { pid?: number; error?: string };
             if (info.pid) {
               await expect.poll(() => alive(info.pid ?? 0), { timeout: 10_000 }).toBe(false);
+            } else if (f === holdSpawnFile) {
+              expect(info.error).toBeTruthy();
             }
           }
         }
