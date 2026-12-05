@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type FreezeLine, FreezeRecorder } from "@core/freeze/freezeRecorder";
 import { armWatchdog } from "@core/freeze/watchdog";
@@ -943,7 +943,7 @@ describe("ProjectFileRules minute-pass stalls", () => {
           wait: async () => {},
           paceMs: () => {
             releaseQueuedGate?.();
-            return 45;
+            return 500;
           },
         },
         () =>
@@ -1054,25 +1054,37 @@ describe("ProjectFileRules minute-pass stalls", () => {
 
       // Overlap in-flight work with worker termination and immediate replacement work so the old
       // worker settles its own pending call with GitWorkerFailureError without affecting the new worker.
-      let onVictimSpawned: (() => void) | undefined;
-      const victimSpawned = new Promise<void>((resolve) => {
-        onVictimSpawned = resolve;
-      });
-      gitProcess.setGitProcessLaunchObserver(() => {
-        onVictimSpawned?.();
-      });
+      const victimPidFile = join(scratchDir("infinitary-victim-pid-"), "pid.txt");
       const victim = gitProcess.withBackgroundGitGate(
         async () => {},
         () =>
-          gitProcess.runGitProcess(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
-            env: process.env,
-            maxBuffer: 1024 * 1024,
-          }),
+          gitProcess.runGitProcess(
+            process.execPath,
+            [
+              "-e",
+              "require('fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 10000);",
+              victimPidFile,
+            ],
+            {
+              env: process.env,
+              maxBuffer: 1024 * 1024,
+            },
+          ),
       );
       const victimRejection = expect(victim).rejects.toSatisfy((err: unknown) =>
         gitProcess.isGitWorkerFailure(err),
       );
-      await victimSpawned;
+      await expect
+        .poll(() => existsSync(victimPidFile), { timeout: 5_000, interval: 10 })
+        .toBe(true);
+      const victimPid = Number(readFileSync(victimPidFile, "utf8").trim());
+      cleanups.push(() => {
+        try {
+          process.kill(victimPid);
+        } catch {
+          // Already exited.
+        }
+      });
       const termination = gitProcess.terminateGitWorkerForTest();
       const replacement = gitProcess.withBackgroundGitGate(
         async () => {},
@@ -1085,6 +1097,11 @@ describe("ProjectFileRules minute-pass stalls", () => {
       await termination;
       await victimRejection;
       expect((await replacement).trim()).toBe(repo.sha);
+      try {
+        process.kill(victimPid);
+      } catch {
+        // Already exited.
+      }
     },
   );
 });

@@ -6,6 +6,7 @@ const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const SECTION_HEADER_PATTERN = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/;
 const REMOTE_SECTION_HEADER_PATTERN = /^remote\s+"([^"]+)"$/i;
 const REMOTE_URL_PATTERN = /^\s*url\s*=\s*\S/i;
+const REPO_FORMAT_VERSION_PATTERN = /^\s*repositoryformatversion\s*=\s*([^#;]*?)\s*(?:[#;].*)?$/i;
 const INCLUDE_SECTION_PATTERN = /^\s*\[include(?:if\b|\s*\])/im;
 const REFTABLE_CONFIG_PATTERN = /^\s*refstorage\s*=\s*reftable\b/im;
 const SIMPLE_BRANCH_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -67,11 +68,9 @@ export async function tryResolveDispatchBaseFast(
 
   const refs = createRefReader(layout.gitDir, layout.commonDir, signal);
   const headRaw = await readTextStrict(join(layout.gitDir, "HEAD"), signal);
-  const headLine = headRaw?.replace(/\r?\n$/, "") ?? "";
-  const validHead =
-    (headLine.startsWith("ref: ") && isValidRefTarget(headLine.slice(5).trim())) ||
-    SHA_PATTERN.test(headRaw?.trim() ?? "");
-  if (!validHead || signal?.aborted) return undefined;
+  const headParsed =
+    headRaw !== null && headRaw !== undefined ? parseLooseRefContent(headRaw) : null;
+  if (!headParsed || headParsed.kind === "invalid" || signal?.aborted) return undefined;
 
   const name = await resolveDefaultBranchName(refs);
   if (name === undefined || signal?.aborted) return undefined;
@@ -211,6 +210,7 @@ async function readGitLayout(repo: string, signal?: AbortSignal): Promise<GitLay
 function parseRemoteNames(config: string): Set<string> | undefined {
   const names = new Set<string>();
   let currentRemote: string | undefined;
+  let inCore = false;
   for (const line of config.split(/\r?\n/)) {
     // Line continuations can hide section-shaped text inside values; defer to Git.
     if (line.trimEnd().endsWith("\\")) return undefined;
@@ -218,6 +218,8 @@ function parseRemoteNames(config: string): Set<string> | undefined {
       const header = line.match(SECTION_HEADER_PATTERN);
       if (!header) return undefined;
       const inner = header[1]?.trim() ?? "";
+      if (/^extensions$/i.test(inner)) return undefined;
+      inCore = /^core$/i.test(inner);
       const remoteMatch = inner.match(REMOTE_SECTION_HEADER_PATTERN);
       if (remoteMatch) {
         const name = remoteMatch[1];
@@ -228,11 +230,26 @@ function parseRemoteNames(config: string): Set<string> | undefined {
       }
       continue;
     }
+    if (inCore) {
+      const versionMatch = line.match(REPO_FORMAT_VERSION_PATTERN);
+      if (versionMatch && versionMatch[1]?.trim() !== "0") return undefined;
+    }
     if (currentRemote && REMOTE_URL_PATTERN.test(line)) {
       names.add(currentRemote);
     }
   }
   return names;
+}
+
+function parseLooseRefContent(
+  content: string,
+): { kind: "symref"; target: string } | { kind: "oid"; oid: string } | { kind: "invalid" } {
+  const line = content.replace(/\r?\n$/, "");
+  if (line.startsWith("ref: ")) {
+    const target = line.slice(5).trim();
+    return isValidRefTarget(target) ? { kind: "symref", target } : { kind: "invalid" };
+  }
+  return SHA_PATTERN.test(line) ? { kind: "oid", oid: line.toLowerCase() } : { kind: "invalid" };
 }
 
 function isValidRefTarget(target: string): boolean {
@@ -278,14 +295,13 @@ function createRefReader(gitDir: string, commonDir: string, signal?: AbortSignal
     const content = await readLoose(refPath);
     if (content === undefined) return undefined;
     if (content === null) return null;
-    const trimmed = content.trim();
-    if (!trimmed.startsWith("ref:")) return null;
-    const target = trimmed.slice(4).trim();
-    if (!isValidRefTarget(target)) return undefined;
+    const parsed = parseLooseRefContent(content);
+    if (parsed.kind === "invalid") return undefined;
+    if (parsed.kind !== "symref") return null;
     // Follow chained symbolic refs as `git symbolic-ref` does.
-    const next = await resolveSymbolicRef(target, depth + 1);
+    const next = await resolveSymbolicRef(parsed.target, depth + 1);
     if (next === undefined) return undefined;
-    return next ?? target;
+    return next ?? parsed.target;
   };
 
   const resolveCommitRef = async (
@@ -297,12 +313,10 @@ function createRefReader(gitDir: string, commonDir: string, signal?: AbortSignal
     // An unreadable loose ref must defer to Git rather than falling back to packed-refs.
     if (content === undefined) return undefined;
     if (content !== null) {
-      const trimmed = content.trim();
-      if (trimmed.startsWith("ref:")) {
-        const target = trimmed.slice(4).trim();
-        return isValidRefTarget(target) ? resolveCommitRef(target, depth + 1) : undefined;
-      }
-      return SHA_PATTERN.test(trimmed) ? trimmed.toLowerCase() : undefined;
+      const parsed = parseLooseRefContent(content);
+      if (parsed.kind === "invalid") return undefined;
+      if (parsed.kind === "symref") return resolveCommitRef(parsed.target, depth + 1);
+      return parsed.oid;
     }
     const packed = await getPackedRefs();
     if (packed === null) return undefined;

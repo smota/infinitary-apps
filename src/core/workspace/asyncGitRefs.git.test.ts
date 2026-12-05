@@ -477,6 +477,66 @@ describe("async git ref resolution for dispatchBase({ fetch: false })", () => {
       ).toBeUndefined();
     }
     await expect(workspace.dispatchBase(wsHead, "origin", { fetch: false })).rejects.toThrow();
+
+    // Leading whitespace before `ref:` in `origin/HEAD` with distinct `main` vs `trunk` tips:
+    // native Git falls back to `main`, so the fast path must not select `trunk`.
+    const { clone: wsOriginHead, sha: mainTip } = await initRemoteAndClone("main");
+    await git(wsOriginHead, ["checkout", "-q", "-b", "trunk"]);
+    const trunkTip = await commitFile(wsOriginHead, "trunk.txt", "trunk\n", "trunk commit");
+    await git(wsOriginHead, ["push", "-q", "-u", "origin", "trunk"]);
+    await git(wsOriginHead, ["remote", "set-head", "origin", "trunk"]);
+    expect(mainTip).not.toBe(trunkTip);
+    expect(await workspace.dispatchBase(wsOriginHead, "origin", { fetch: false })).toEqual({
+      sha: trunkTip,
+      ref: "origin/trunk",
+      fetch: "none",
+    });
+    const wsOriginSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(wsOriginHead, trunkTip)
+        : undefined;
+    writeFileSync(
+      join(wsOriginHead, ".git", "refs", "remotes", "origin", "HEAD"),
+      "  ref: refs/remotes/origin/trunk\n",
+    );
+    if (wsOriginSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(wsOriginHead, "origin", {
+          objectsKey: wsOriginSnap.objectsKey,
+          oids: new Map([
+            [trunkTip, wsOriginSnap.looseExists],
+            [mainTip, true],
+          ]),
+        }),
+      ).toBeUndefined();
+    }
+    expect(await workspace.dispatchBase(wsOriginHead, "origin", { fetch: false })).toEqual({
+      sha: mainTip,
+      ref: "origin/main",
+      fetch: "none",
+    });
+
+    // Unsupported `core.repositoryformatversion` must defer to native Git and fail rather than returning warmed state.
+    const { clone: badFmt, sha: badFmtSha } = await initRemoteAndClone("main");
+    expect(await workspace.dispatchBase(badFmt, "origin", { fetch: false })).toEqual({
+      sha: badFmtSha,
+      ref: "origin/main",
+      fetch: "none",
+    });
+    const badFmtSnap =
+      typeof process.getuid === "function"
+        ? await readRepoObjectStoreSnapshot(badFmt, badFmtSha)
+        : undefined;
+    await git(badFmt, ["config", "core.repositoryformatversion", "2"]);
+    if (badFmtSnap) {
+      expect(
+        await tryResolveDispatchBaseFast(badFmt, "origin", {
+          objectsKey: badFmtSnap.objectsKey,
+          oids: new Map([[badFmtSha, badFmtSnap.looseExists]]),
+        }),
+      ).toBeUndefined();
+    }
+    await expect(workspace.dispatchBase(badFmt, "origin", { fetch: false })).rejects.toThrow();
   });
 
   it.runIf(process.platform === "win32")(

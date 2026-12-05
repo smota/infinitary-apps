@@ -868,7 +868,7 @@ export class WorkspaceService {
       };
     }
     const origin = await git(repo, ["remote", "get-url", remoteName], { signal }).catch((error) => {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || isGitWorkerFailure(error)) throw error;
       return "";
     });
     const name = await defaultBranchName(repo, signal);
@@ -889,7 +889,7 @@ export class WorkspaceService {
     const pushOrigin = await git(repo, ["config", "--get", `remote.${remoteName}.pushurl`], {
       signal,
     }).catch((error) => {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || isGitWorkerFailure(error)) throw error;
       return "";
     });
     const where = forgeOf(origin, this.options.knownHosts?.() ?? []);

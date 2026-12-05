@@ -483,26 +483,43 @@ function runGitInWindowsWorker(
       reject(Object.assign(abortError(signal), { cmd, stdout: "", stderr: "" }));
       return;
     }
-    const handle = ensureGitWorker();
+    let handle: GitWorkerHandle;
+    try {
+      handle = ensureGitWorker();
+    } catch (caught) {
+      reject(new GitWorkerFailureError(caught instanceof Error ? caught.message : String(caught)));
+      return;
+    }
     const id = nextWorkerId++;
     const cancelFlag = signal ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
     const onAbort = () => {
       if (cancelFlag) Atomics.store(cancelFlag, 0, 1);
-      handle.worker.postMessage({ cancel: id });
+      try {
+        handle.worker.postMessage({ cancel: id });
+      } catch {
+        // Worker is already shutting down; its exit/error handler settles pending calls.
+      }
     };
     handle.pending.set(id, { args, cmd, signal, onAbort, resolve, reject });
     handle.worker.ref();
     signal?.addEventListener("abort", onAbort, { once: true });
-    handle.worker.postMessage({
-      id,
-      file,
-      args: [...args],
-      env,
-      maxBuffer,
-      timeoutMs,
-      cancelFlag,
-      observeLaunch: launchObserver !== undefined,
-      paceMs,
-    });
+    try {
+      handle.worker.postMessage({
+        id,
+        file,
+        args: [...args],
+        env,
+        maxBuffer,
+        timeoutMs,
+        cancelFlag,
+        observeLaunch: launchObserver !== undefined,
+        paceMs,
+      });
+    } catch (caught) {
+      handle.pending.delete(id);
+      if (handle.pending.size === 0) handle.worker.unref();
+      signal?.removeEventListener("abort", onAbort);
+      reject(new GitWorkerFailureError(caught instanceof Error ? caught.message : String(caught)));
+    }
   });
 }

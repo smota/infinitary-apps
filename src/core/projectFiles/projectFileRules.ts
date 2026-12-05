@@ -12,7 +12,7 @@ import {
 import type { Scheduler } from "../orchestrator/scheduler";
 import type { TypedWake } from "../orchestrator/wakes";
 import type { ScheduleRecord } from "../storage/scheduleStore";
-import { withBackgroundGitGate } from "../workspace/gitProcess";
+import { isGitWorkerFailure, withBackgroundGitGate } from "../workspace/gitProcess";
 import { projectFaultWords } from "./faultWords";
 import { commitsLanded, commitsTouching, readProjectFolder } from "./readFolder";
 
@@ -605,7 +605,7 @@ export class ProjectFileRules {
           });
         }
       } catch (caught) {
-        if (signal?.aborted) throw caught;
+        if (signal?.aborted || isGitWorkerFailure(caught)) throw caught;
         faults.push({ kind: "invalid", path: rule.paths[0], field: "when" });
       }
     }
