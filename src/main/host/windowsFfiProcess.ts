@@ -68,7 +68,6 @@ export function createWindowsFfiProcessSpawner(entryPath: string): HostChildSpaw
   };
 }
 
-/** Configures the Windows FFI utility-process worker and disposes it on app quit. */
 export function configureWindowsFfiWorker(
   mainDir: string,
   onQuit: (dispose: () => void) => void,

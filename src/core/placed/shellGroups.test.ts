@@ -177,6 +177,7 @@ describe("a Claude crewmate's shell that names itself", () => {
     expect(
       await claimShellGroup(groups, "task-c", CLAUDE_SERVER, {
         appPid: APP,
+        platform: "darwin",
         read: reading(CLAUDE_RUNNING),
       }),
     ).toBe(false);
