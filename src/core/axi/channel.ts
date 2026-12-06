@@ -196,7 +196,8 @@ export type AxiChannelOptions = {
    * (`CREW_SHELL_PROGRAM`), so the command door refuses what it leaves
    * running until its task closes. Without it, nothing is kept.
    */
-  shellGroups?: Pick<ShellGroups, "add">;
+  shellGroups?: Pick<ShellGroups, "add"> &
+    Partial<Pick<ShellGroups, "isOpen" | "hasConflict" | "addPending" | "retainClosed" | "releaseClosedJobs">>;
 };
 
 /** The variables a task's shell carries (`resources/axi-bin/infinitary-axi` reads them). */
@@ -522,10 +523,9 @@ export class AxiChannel {
       return;
     }
     const key = request.headers[KEY_HEADER];
-    const grant =
-      typeof key === "string" && /^[0-9a-f]{64}$/.test(key)
-        ? this.byDigest.get(digestOf(key))
-        : undefined;
+    const keyDigest =
+      typeof key === "string" && /^[0-9a-f]{64}$/.test(key) ? digestOf(key) : undefined;
+    const grant = keyDigest ? this.byDigest.get(keyDigest) : undefined;
     if (!grant) {
       request.resume();
       answer(
@@ -548,7 +548,7 @@ export class AxiChannel {
     if (form.get("tool") === CREW_SHELL_PROGRAM) {
       const pid = Number(form.get("pid"));
       const groups = this.options.shellGroups;
-      const isAuthorized = () => this.byDigest.get(digestOf(key)) === grant;
+      const isAuthorized = () => (keyDigest ? this.byDigest.get(keyDigest) === grant : false);
       let kept = false;
       let retainedStarted: string | undefined;
       if (groups && Number.isSafeInteger(pid) && pid > 0 && isAuthorized()) {
@@ -559,7 +559,7 @@ export class AxiChannel {
           },
         }).catch(() => false);
         if (!kept) {
-          const taskClosed = !groups.isOpen(grant.taskId);
+          const taskClosed = groups.isOpen ? !groups.isOpen(grant.taskId) : false;
           const grantRevoked = !isAuthorized();
           const reason = taskClosed
             ? "task closed"
@@ -578,7 +578,7 @@ export class AxiChannel {
           );
         }
       }
-      const stillLive = isAuthorized() && (groups ? groups.isOpen(grant.taskId) : true);
+      const stillLive = isAuthorized() && (groups?.isOpen ? groups.isOpen(grant.taskId) : true);
       if (hostPlatform() === "win32" && (!kept || !stillLive)) {
         answer(
           failed(

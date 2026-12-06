@@ -20,7 +20,6 @@ import { configureSettingsPath, hostPath } from "@core/hostEnv";
 import { type Core, startCore } from "@core/index";
 import { isAllowedOpenExternalUrl } from "@core/openExternal";
 import { appPathsFor } from "@core/paths";
-import { windowsFfiWorker } from "@core/placed/windowsFfiWorker";
 import { ownWindowsBirth } from "@core/placed/windowsProcesses";
 import { dataFolderRefusal } from "@core/storage/dataFolderRefusal";
 import { clearPrivateTemp, keepDataFolderPrivate } from "@core/storage/ownerOnly";
@@ -91,7 +90,7 @@ import {
   nativeStandbyLock,
 } from "./host/nativeSecrets";
 import { openWindowStandIn } from "./host/openWindowStandIn";
-import { createWindowsFfiProcessSpawner } from "./host/windowsFfiProcess";
+import { configureWindowsFfiWorker } from "./host/windowsFfiProcess";
 import { broadcast, registerIpc } from "./ipc";
 import { followWindowCommands, moveCommands, shellCommands } from "./keyboard";
 import { KeyReminderStore } from "./keyReminders";
@@ -1101,12 +1100,7 @@ export async function startApp(
       // out/main), which the shell serves its own frames and the first mate
       // answers a phone (docs/view.md, "Panels on the phone").
       const frameLib = { dir: join(mainDir, "../frame-lib"), pins: frameLibPins };
-      if (hostPlatform() === "win32") {
-        windowsFfiWorker.configureSpawner(
-          createWindowsFfiProcessSpawner(join(mainDir, "windowsFfiProcess.js")),
-        );
-        app.once("will-quit", () => windowsFfiWorker.dispose());
-      }
+      configureWindowsFfiWorker(mainDir, (dispose) => app.once("will-quit", dispose));
       const ownSecrets = nativeSecrets({
         platform: hostPlatform(),
         choice: userDataChoice,

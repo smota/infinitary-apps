@@ -121,6 +121,7 @@ describe("a Claude crewmate's shell that names itself", () => {
     expect(
       await claimShellGroup(groups, "task-c", CLAUDE_SHELL, {
         appPid: APP,
+        platform: "darwin",
         read: reading(CLAUDE_RUNNING),
       }),
     ).toBe(true);
@@ -147,7 +148,11 @@ describe("a Claude crewmate's shell that names itself", () => {
 61201 61200 61200   0:00.00   1104 Thu Nov 12 09:51:30 2026     S`;
     const groups = new ShellGroups();
     expect(
-      await claimShellGroup(groups, "task-c", 61201, { appPid: APP, read: reading(childOfShell) }),
+      await claimShellGroup(groups, "task-c", 61201, {
+        appPid: APP,
+        platform: "darwin",
+        read: reading(childOfShell),
+      }),
     ).toBe(true);
     expect(groups.of(CLAUDE_SHELL)).toEqual({
       owner: "task-c",
@@ -162,6 +167,7 @@ describe("a Claude crewmate's shell that names itself", () => {
     expect(
       await claimShellGroup(groups, "task-c", CLAUDE_SHELL, {
         appPid: 52000,
+        platform: "darwin",
         read: reading(CLAUDE_RUNNING),
       }),
     ).toBe(false);

@@ -465,7 +465,8 @@ export class WindowsJobs {
       const order = held.order;
       const leaderBirth = held.started;
       const targets = rows ? descendantsFromRows(pid, leaderBirth, rows) : undefined;
-      const retry = (async () => {
+      let retry: Promise<{ started: string; adopted: boolean } | undefined> | undefined;
+      retry = (async () => {
         try {
           const status = await windowsFfiWorker.joinStarted(
             jobName(pid, leaderBirth),
@@ -550,7 +551,8 @@ export class WindowsJobs {
       });
       return { started: leaderBirth, adopted: false };
     }
-    const adoption = (async () => {
+    let adoption: Promise<{ started: string; adopted: boolean } | undefined> | undefined;
+    adoption = (async () => {
       try {
         const status = await windowsFfiWorker.joinStarted(
           jobTitle,
