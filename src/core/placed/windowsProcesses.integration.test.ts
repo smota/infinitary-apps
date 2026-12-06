@@ -1212,7 +1212,7 @@ c.once("error", (e) => fs.writeFileSync(${JSON.stringify(holdSpawnFile)}, JSON.s
 setInterval(() => {}, 1000);
 `,
       );
-      const capMs = 300;
+      const capMs = 800;
       const startedCapAt = Date.now();
       const capRun = capJobs.run({
         ownerId: "task-cap-cancel",
